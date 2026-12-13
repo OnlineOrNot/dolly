@@ -5293,12 +5293,18 @@ it.for([
 );
 
 it("bounds a hung inline begin and repairs the same session", async () => {
-  model(() => answer("Repaired begin"));
+  const requests = model(() => answer("Repaired begin"));
   await switchOn();
 
   const automation = await create({ name: "Hung begin", prompt: "Do the thing" });
-  const hung = Promise.withResolvers<never>();
-  const begin = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(() => hung.promise);
+  const hung = new AbortController();
+
+  const begin = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async () => {
+    await scheduler.wait(RUN_CREATION_STALL_MS * 2, { signal: hung.signal });
+
+    throw new Error("begin outlived the creation deadline");
+  });
+
   const realSetTimeout = globalThis.setTimeout;
 
   const timer = vi
@@ -5320,6 +5326,7 @@ it("bounds a hung inline begin and repairs the same session", async () => {
     const [row] = await runsOf(automation.id);
 
     expect(row).toMatchObject({ status: "running", sessionId: expect.any(String) });
+    expect(requests).toHaveLength(0);
     begin.mockRestore();
     timer.mockRestore();
     await alarmAt(Date.now() + 60_000);
@@ -5327,8 +5334,9 @@ it("bounds a hung inline begin and repairs the same session", async () => {
     expect(await runsOf(automation.id)).toEqual([
       expect.objectContaining({ sessionId: row?.sessionId, summary: "Repaired begin" }),
     ]);
+    expect(requests).toHaveLength(1);
   } finally {
-    hung.reject(new Error("release hung begin"));
+    hung.abort();
     await inFlight.catch(() => undefined);
   }
 });
@@ -5769,7 +5777,9 @@ it.for([false, true])(
       agent.alarm({ scheduledTime: deadline, isRetry: false, retryCount: 0 }),
     );
 
-    expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running", sessionId: id });
+    expect(await runsOf(automation.id)).toEqual([
+      expect.objectContaining({ status: "running", sessionId: id }),
+    ]);
     expect(
       await runInDurableObject(owner(), (_, state) => state.storage.getAlarm()),
     ).toBeGreaterThan(now);
@@ -5782,18 +5792,22 @@ const recoveryOrigins = ["manual", "webhook", "one-off", "recurring"] as const;
 it.for(
   [false, true].flatMap((rollback) =>
     recoveryOrigins.flatMap((origin) =>
-      (origin === "manual" || origin === "webhook"
-        ? (["marker", "home", "placement", "continuation"] as const)
-        : (["marker", "home", "continuation"] as const)
+      (origin === "one-off"
+        ? (["marker", "home", "continuation"] as const)
+        : (["marker", "home", "placement", "continuation"] as const)
       ).map((fault) => ({ rollback, origin, fault })),
     ),
   ),
 )(
   "recovers an outstanding $origin run across eviction (rollback: $rollback; fault: $fault)",
   async ({ rollback, origin, fault }) => {
-    const requests = model((_, request) =>
-      fault === "placement" || fault === "marker" ? answer("Recovered run") : hang(request),
-    );
+    let nextTick = false;
+
+    const requests = model((_, request) => {
+      if (nextTick) return answer("Next scheduled run");
+
+      return fault === "placement" || fault === "marker" ? answer("Recovered run") : hang(request);
+    });
 
     if (fault === "marker") {
       const push = Agent.prototype.sessionFacts;
@@ -5802,7 +5816,9 @@ it.for(
         this: Agent,
         input,
       ) {
-        return input.runEnd ? { stored: false, woke: false } : await push.call(this, input);
+        return input.runEnd && !nextTick
+          ? { stored: false, woke: false }
+          : await push.call(this, input);
       });
     }
 
@@ -5859,15 +5875,34 @@ it.for(
       );
 
       try {
-        await expect(run()).rejects.toThrow("owner interrupted before placement");
+        if (origin === "recurring") await run();
+        else await expect(run()).rejects.toThrow("owner interrupted before placement");
+        expect(stop).toHaveBeenCalledTimes(1);
       } finally {
         stop.mockRestore();
       }
     } else await run();
 
-    const [row] = await runsOf(automation.id);
+    const claims = () =>
+      runInDurableObject(owner(), async (agent) => {
+        const doc = await agent["harness"].snapshot(
+          AutomationDoc,
+          automation.id,
+          BACKGROUND_CONTEXT,
+        );
 
-    expect(row?.status).toBe("running");
+        return doc?.state?.runs ?? [];
+      });
+
+    const key =
+      origin === "manual" || origin === "webhook"
+        ? `${origin}:eviction-fixture`
+        : `schedule:${before}`;
+
+    const admitted = await claims();
+    const [row] = admitted;
+
+    expect(admitted).toEqual([expect.objectContaining({ key, status: "running" })]);
 
     const keys = (await keysOf("owner")).filter((key) =>
       key.startsWith(`create-open:run:${automation.id}:`),
@@ -5875,19 +5910,19 @@ it.for(
 
     expect(keys).toHaveLength(fault === "marker" ? 1 : 0);
 
-    const id = row?.sessionId;
+    const id = row?.publicId;
+    const beforeRecovery = await runsOf(automation.id);
+
+    expect(beforeRecovery).toEqual([expect.objectContaining({ status: "running" })]);
+    expect(beforeRecovery[0]?.sessionId).toBe(id);
 
     if (fault !== "placement") {
       if (id === undefined) throw new Error("missing recorded session");
 
-      const key =
-        origin === "manual" || origin === "webhook"
-          ? `${origin}:eviction-fixture`
-          : `schedule:${before}`;
-
       await expect
         .poll(() => object(id).automationBeginState(`automation:${automation.id}:${key}`))
         .toBe("begun");
+      await expect.poll(() => requests.length).toBe(1);
 
       if (fault === "marker")
         await expect
@@ -5940,17 +5975,66 @@ it.for(
     await abortAllDurableObjects();
     await wake(scheduledTime);
 
+    const succeeded = fault === "marker" || (fault === "placement" && origin !== "webhook");
+    const status = succeeded ? "succeeded" : "failed";
+
+    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe(status);
+    const repaired = await claims();
+    const [recovered] = repaired;
+    const recoveredId = id ?? recovered?.publicId;
+
+    expect(repaired).toEqual([expect.objectContaining({ key, at: row?.at, status })]);
+    expect(recovered?.publicId).toBe(recoveredId);
+    const published = await runsOf(automation.id);
+
+    expect(published).toEqual([expect.objectContaining({ status })]);
+    expect(published[0]?.sessionId).toBe(recoveredId);
+
+    if (!succeeded && fault === "placement") expect(recoveredId).toBeUndefined();
+
+    if (fault === "placement" && succeeded) {
+      if (recovered?.publicId === undefined) throw new Error("recovered claim has no session");
+
+      expect(
+        await object(recovered.publicId).automationBeginState(`automation:${automation.id}:${key}`),
+      ).toBe("begun");
+    }
+
+    expect(requests).toHaveLength(fault === "placement" && origin === "webhook" ? 0 : 1);
+
+    if (origin !== "recurring") return;
+
+    const due = before + 10 * 60_000;
+    const nextKey = `schedule:${due}`;
+    nextTick = true;
+
+    expect(await alarm()).toBeLessThanOrEqual(due);
+    vi.spyOn(Date, "now").mockReturnValue(due);
+    expect(await runDurableObjectAlarm(owner())).toBe(true);
+    expect(await claims()).toEqual([
+      expect.objectContaining({ key: nextKey, trigger: "schedule", at: due }),
+      recovered,
+    ]);
+
     await expect
-      .poll(async () => (await runsOf(automation.id))[0]?.status)
-      .toBe(
-        fault === "marker" || (fault === "placement" && origin === "manual")
-          ? "succeeded"
-          : "failed",
-      );
-    expect(await runsOf(automation.id)).toHaveLength(1);
-    expect(requests.length).toBeLessThanOrEqual(
-      fault === "placement" && origin === "webhook" ? 0 : 1,
-    );
+      .poll(() => runsOf(automation.id))
+      .toEqual([
+        expect.objectContaining({ status: "succeeded", summary: "Next scheduled run" }),
+        published[0],
+      ]);
+
+    const settled = await claims();
+    const [next] = settled;
+    const nextId = next?.publicId ?? next?.conversationId?.toString();
+
+    expect(settled).toEqual([
+      expect.objectContaining({ key: nextKey, status: "succeeded" }),
+      recovered,
+    ]);
+    expect(nextId).toEqual(expect.any(String));
+    expect(nextId).not.toBe(recoveredId);
+    expect((await runsOf(automation.id))[0]?.sessionId).toBe(nextId);
+    expect(requests).toHaveLength(2);
   },
 );
 
@@ -6032,7 +6116,7 @@ it("keeps an indexed repair alarm for unfinished claims from earlier pages", asy
   const ids = Array.from({ length: 9 }, () => minted());
   const stalled = ids[0];
 
-  await runInDurableObject(owner(), async (agent) => {
+  const offline = await runInDurableObject(owner(), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       const state = (await tx.doc(AutomationDoc, automation.id, null)).state;
 
@@ -6049,12 +6133,16 @@ it("keeps an indexed repair alarm for unfinished claims from earlier pages", asy
     }, BACKGROUND_CONTEXT);
 
     const lookup = agent["homeStub"].bind(agent);
-    vi.spyOn(agent, "homeStub").mockImplementation(async (id) => {
+
+    const offline = vi.spyOn(agent, "homeStub").mockImplementation(async (id) => {
       if (id === stalled) throw new Error("home temporarily unreadable");
 
       return await lookup(id);
     });
+
     await agent["armWebCreationRepair"]();
+
+    return offline;
   });
 
   await alarmAt(now + 60_000);
@@ -6062,6 +6150,14 @@ it("keeps an indexed repair alarm for unfinished claims from earlier pages", asy
   await alarmAt(now + 90_000);
   expect((await runsOf(automation.id)).filter((run) => run.status === "running")).toHaveLength(1);
   expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBe(now + 120_000);
+  offline.mockRestore();
+  const next = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+  expect(next).toBe(now + 120_000);
+  await alarmAt(now + 120_000);
+  expect(await runsOf(automation.id)).toEqual(
+    ids.map((sessionId) => expect.objectContaining({ sessionId, status: "failed" })),
+  );
+  expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
 });
 
 it("does not queue run repair on cold start for an index with only definitions", async () => {

@@ -280,24 +280,63 @@ const TRACKER_NO_IDENTITY = {
   linkPull: "the link names a pull request, not a caller",
   unlinkPull: "the link names a pull request, not a caller",
   linkSession: "the link names a child session, not the caller",
+  projectOwner: "the owner object reads the project's assignment",
+  ownerReplyClaim: "the owner object claims a reply for the assigned session",
+  ownerReplyRetarget: "the owner object redirects a reply to the assigned session",
+  ownerReplySettle: "the owner object records a reply outcome",
 };
 
 const ISSUES_ACTOR_BINDING = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+this\.issuesActor\(/g;
 
-function methodCalls(source, methods) {
+function trackerCalls(source) {
   const code = withoutComments(source);
+  const members = membersOf(code);
+  const aliases = new Map();
   const calls = [];
 
-  for (const method of methods) {
-    const pattern = new RegExp("[.]" + "\\s*" + method + "\\s*[(]", "g");
+  for (const match of code.matchAll(/this\.env\.PROJECTS\.getByName\s*\(/g)) {
+    const open = match.index + match[0].length - 1;
+    const end = open + argumentText(code, open).length + 2;
+    const direct = /^\s*\.\s*([\w$]+)\s*\(/.exec(code.slice(end));
 
-    for (const match of source.matchAll(pattern)) {
-      const open = match.index + match[0].length - 1;
-      calls.push({ method, argument: argumentText(code, open), index: match.index });
+    if (direct !== null) {
+      calls.push(direct[1]);
+      continue;
+    }
+
+    const member = memberOf(match.index, members);
+    const binding = /\bconst\s+([\w$]+)\s*=\s*$/.exec(code.slice(member, match.index));
+
+    if (binding !== null) {
+      const names = aliases.get(member) ?? new Set();
+      names.add(binding[1]);
+      aliases.set(member, names);
     }
   }
 
-  return calls.sort((a, b) => a.index - b.index);
+  for (const match of code.matchAll(/([\w$]+)\s*\.\s*([\w$]+)\s*\(/g)) {
+    const [, receiver, method] = match;
+
+    if (aliases.get(memberOf(match.index, members))?.has(receiver)) calls.push(method);
+  }
+
+  return calls;
+}
+
+function trackerIdentityCalls(source) {
+  const code = withoutComments(source);
+  const calls = [];
+
+  for (const match of source.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const method = match[1];
+
+    if (!Object.hasOwn(TRACKER_IDENTITY_FIELDS, method)) continue;
+
+    const open = match.index + match[0].length - 1;
+    calls.push({ method, argument: argumentText(code, open), index: open });
+  }
+
+  return calls;
 }
 
 function argumentText(source, open) {
@@ -382,11 +421,11 @@ function fieldExpression(argument, field) {
 test("a session names itself in every tracker call, never a caller", async () => {
   const source = await readFile(AGENT, "utf8");
   const methods = [...Object.keys(TRACKER_IDENTITY_FIELDS), ...Object.keys(TRACKER_NO_IDENTITY)];
-  const calls = methodCalls(source, methods);
+  const calls = trackerCalls(source);
 
   assert.ok(calls.length >= 10, `only ${calls.length} tracker calls found in agent.ts`);
 
-  const seen = new Set(calls.map(({ method }) => method));
+  const seen = new Set(calls);
   const unlisted = [...seen].filter((method) => !methods.includes(method)).sort();
 
   assert.deepEqual(
@@ -400,11 +439,8 @@ test("a session names itself in every tracker call, never a caller", async () =>
     "a tracker method listed above is no longer called from agent.ts",
   );
 
-  for (const { method, argument, index } of calls) {
+  for (const { method, argument, index } of trackerIdentityCalls(source)) {
     const field = TRACKER_IDENTITY_FIELDS[method];
-
-    if (field === undefined) continue;
-
     const expression = fieldExpression(argument, field);
 
     const own =
