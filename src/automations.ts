@@ -1,4 +1,5 @@
 import type { ReviewOutcome } from "./session-facts";
+import type { PublicSessionId } from "./session-id";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
@@ -178,7 +179,19 @@ export const AutomationDoc = defineDocFamily<{ state: State | null }, null>({
   checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= CHECKPOINT_EVERY,
 });
 
-export const AutomationIndex = defineDoc<{ automations: Record<string, { nextRunAt?: number }> }>({
+type Index = {
+  automations: Record<
+    string,
+    {
+      nextRunAt?: number;
+      claimedAt?: number;
+      claimAlarmAt?: number;
+      repairAt?: number;
+    }
+  >;
+};
+
+export const AutomationIndex = defineDoc<Index>({
   kind: "app.automation-index",
   version: 1,
   scope: "session",
@@ -391,6 +404,27 @@ export type RunInput = {
   content: string;
 };
 
+export function clearAutomationRepair(index: Index, id: string, runs: readonly AutomationRun[]) {
+  const entry = index.automations[id];
+
+  if (entry?.repairAt === undefined) return;
+
+  if (
+    runs.some(
+      (run) =>
+        run.status === "running" &&
+        run.taskId === undefined &&
+        run.conversationId === undefined &&
+        (run.trigger === "schedule" || run.trigger === "manual" || run.trigger === "webhook"),
+    )
+  )
+    return;
+
+  delete entry.repairAt;
+  delete entry.claimedAt;
+  delete entry.claimAlarmAt;
+}
+
 async function settle(
   tx: Tx,
   automationId: string,
@@ -398,9 +432,14 @@ async function settle(
   outcome: Pick<AutomationRun, "status" | "summary" | "error">,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-  const run = state?.runs.find((entry) => entry.key === key);
+
+  if (!state) return;
+
+  const run = state.runs.find((entry) => entry.key === key);
 
   if (!run || run.status !== "running") return;
   run.status = outcome.status;
@@ -409,6 +448,8 @@ async function settle(
   if (outcome.summary) run.summary = outcome.summary;
 
   if (outcome.error) run.error = outcome.error;
+
+  clearAutomationRepair(index, automationId, state.runs);
 }
 
 export async function settleRunBySession(
@@ -418,9 +459,14 @@ export async function settleRunBySession(
   outcome: Pick<AutomationRun, "status" | "summary" | "error">,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-  const run = state?.runs.find((entry) => entry.publicId === publicId);
+
+  if (!state) return;
+
+  const run = state.runs.find((entry) => entry.publicId === publicId);
 
   if (!run || run.status !== "running") return;
   run.status = outcome.status;
@@ -429,6 +475,8 @@ export async function settleRunBySession(
   if (outcome.summary) run.summary = outcome.summary;
 
   if (outcome.error) run.error = outcome.error;
+
+  clearAutomationRepair(index, automationId, state.runs);
 }
 
 export async function recordRunSession(
@@ -436,6 +484,7 @@ export async function recordRunSession(
   automationId: string,
   key: string,
   publicId: string,
+  expectedAt?: number,
 ): Promise<boolean> {
   if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return false;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
@@ -443,7 +492,13 @@ export async function recordRunSession(
 
   if (!state || !run || run.status !== "running") return false;
 
-  if (run.conversationId !== undefined || run.taskId !== undefined) return false;
+  if (
+    (expectedAt !== undefined && run.at !== expectedAt) ||
+    (run.publicId !== undefined && run.publicId !== publicId) ||
+    run.conversationId !== undefined ||
+    run.taskId !== undefined
+  )
+    return false;
 
   run.publicId = publicId;
 
@@ -541,7 +596,9 @@ export async function failRun(
   error: string,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
 
   if (!state) return;
@@ -559,6 +616,8 @@ export async function failRun(
     const request = Object.hasOwn(state.requests, key) ? state.requests[key] : undefined;
 
     if (request !== undefined) delete request.publicId;
+
+    clearAutomationRepair(index, automationId, state.runs);
 
     return;
   }
@@ -649,6 +708,23 @@ function admitted(state: State, key: string) {
   };
 }
 
+async function stillAdmitted(
+  harness: Harness,
+  id: string,
+  key: string,
+  sessionId: string | undefined,
+) {
+  if (sessionId === undefined) return false;
+
+  try {
+    const state = (await harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state;
+
+    return state != null && admitted(state, key)?.sessionId === sessionId;
+  } catch {
+    return false;
+  }
+}
+
 function remember(
   state: State,
   key: string,
@@ -664,8 +740,6 @@ function remember(
     ...(session.publicId !== undefined && { publicId: session.publicId }),
   };
 }
-
-type Index = { automations: Record<string, { nextRunAt?: number }> };
 
 function setNext(index: Index, state: State, at: number | undefined) {
   const listed = index.automations[state.automation.id];
@@ -703,7 +777,7 @@ function pendingAfterSave(next: Automation, previous: Readonly<State> | undefine
 }
 
 type Claim =
-  | { status: "duplicate"; sessionId?: string; hosted?: boolean }
+  | { status: "duplicate"; sessionId?: string; hosted?: boolean; running?: boolean }
   | { status: "busy"; sessionId?: string }
   | { status: "stale" }
   | { status: "claimed" }
@@ -721,6 +795,9 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
+  prearmRunRepair: () => Promise<{ alarm: number; release: () => void }>;
+  fenceRunPlacement: <T>(work: () => Promise<T>) => Promise<T>;
+  scheduledRepairHorizonMs: number;
 
   start: (request: {
     automationId: string;
@@ -735,7 +812,10 @@ export type AutomationObjectRuns = {
     | { pending: true }
   >;
 
-  marker: (automationId: string, runKey: string) => Promise<string | undefined>;
+  marker: (
+    automationId: string,
+    runKey: string,
+  ) => Promise<PublicSessionId | "unreadable" | undefined>;
 
   abandon: (
     automationId: string,
@@ -748,7 +828,7 @@ export type AutomationObjectRuns = {
 type AdmissionRuntime = {
   objectRuns: AutomationObjectRuns;
 
-  objectLive: Map<string, boolean>;
+  objectLive: Map<string, { at: number; publicId?: string; live: boolean }>;
 };
 
 async function stillRunning(tx: Tx, run: AutomationRun) {
@@ -782,10 +862,33 @@ async function admit(
 
   const objectRuns = await runtime.objectRuns.enabled();
 
-  const claim: Claim = await harness.commit(async (tx): Promise<Claim> => {
+  const repair = objectRuns ? await runtime.objectRuns.prearmRunRepair() : undefined;
+  const claimAlarmAt = repair?.alarm;
+
+  const retiringSchedule = [...runtime.objectLive].some(
+    ([runKey, observed]) =>
+      runKey !== key &&
+      runKey.startsWith("schedule:") &&
+      observed.publicId === undefined &&
+      !observed.live,
+  );
+
+  const commitClaim = async (work: (tx: Tx) => Promise<Claim>) => {
+    const commit = () => harness.commit(work, BACKGROUND_CONTEXT);
+
+    try {
+      return await (retiringSchedule ? runtime.objectRuns.fenceRunPlacement(commit) : commit());
+    } finally {
+      repair?.release();
+    }
+  };
+
+  const claim = await commitClaim(async (tx): Promise<Claim> => {
     const index = await tx.doc(AutomationIndex);
 
-    if (!Object.hasOwn(index.automations, id)) return { status: "stale" };
+    const indexed = index.automations[id];
+
+    if (indexed === undefined || !Object.hasOwn(index.automations, id)) return { status: "stale" };
     const state = (await tx.doc(AutomationDoc, id, null)).state;
 
     if (!state) return { status: "stale" };
@@ -797,6 +900,9 @@ async function admit(
         status: "duplicate",
         ...(duplicate.sessionId !== undefined && { sessionId: duplicate.sessionId }),
         ...(duplicate.hosted && { hosted: true }),
+        ...(state.runs.some((run) => run.key === key && run.status === "running") && {
+          running: true,
+        }),
       };
 
     if (state.revision !== revision) return { status: "stale" };
@@ -830,14 +936,26 @@ async function admit(
         continue;
       }
 
+      const observed = runtime.objectLive.get(run.key);
+
+      const dead =
+        observed?.live === false && observed.at === run.at && observed.publicId === run.publicId;
+
       if (run.trigger === "pull_request" && run.publicId !== undefined) {
-        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+        if (!dead) running.push(run);
 
         continue;
       }
 
       if (run.taskId === undefined) {
-        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+        const placing =
+          dead &&
+          run.trigger === "schedule" &&
+          run.publicId === undefined &&
+          (await runtime.objectRuns.marker(id, run.key).catch(() => "unreadable" as const)) !==
+            undefined;
+
+        if (!dead || placing) running.push(run);
         else {
           run.status = "failed";
           run.finishedAt = at;
@@ -853,6 +971,8 @@ async function admit(
         run.error = "The run ended without reporting back";
       }
     }
+
+    clearAutomationRepair(index, id, state.runs);
 
     const limit = running.every((run) => run.trigger === trigger) ? concurrency : 1;
 
@@ -871,7 +991,15 @@ async function admit(
 
       record(state, { key, trigger, at, status: "running" });
 
+      if (claimAlarmAt !== undefined) indexed.repairAt ??= claimAlarmAt;
+
       if (due === undefined) remember(state, key, at);
+      else {
+        indexed.claimedAt = at;
+
+        if (claimAlarmAt === undefined) delete indexed.claimAlarmAt;
+        else indexed.claimAlarmAt = claimAlarmAt;
+      }
 
       return { status: "claimed" };
     }
@@ -909,14 +1037,22 @@ async function admit(
     if (due === undefined) remember(state, key, at, { conversationId: conversation.id });
 
     return { status: "started", conversationId: conversation.id };
-  }, BACKGROUND_CONTEXT);
+  });
 
   if (claim.status === "started")
     return { status: "started", conversationId: claim.conversationId };
 
   if (claim.status !== "claimed") {
-    if (claim.status === "duplicate" && objectRuns && claim.hosted !== true) {
+    if (
+      claim.status === "duplicate" &&
+      (objectRuns || payload !== undefined) &&
+      !claim.hosted &&
+      claim.running
+    ) {
       const open = await runtime.objectRuns.marker(id, key);
+
+      if (open === "unreadable" || (open !== undefined && !objectRuns))
+        return { status: "pending" };
 
       if (open !== undefined) {
         const resumed = await runtime.objectRuns.start({
@@ -936,7 +1072,8 @@ async function admit(
           };
 
         if (payload !== undefined) return { status: "pending" };
-      }
+      } else if (payload !== undefined && !(await stillAdmitted(harness, id, key, claim.sessionId)))
+        return { status: "pending" };
     }
 
     return claim;
@@ -1083,7 +1220,7 @@ export class Automations {
             doc.state.automation = automation;
             doc.state.revision = revision + 1;
           } else doc.state = { automation, revision: 1, runs: [], requests: {} };
-          index.automations[id] = {};
+          index.automations[id] ??= {};
           setNext(index, doc.state, pending);
 
           return { saved: detach(view(doc.state)) };
@@ -1223,7 +1360,9 @@ export class Automations {
   private async duplicateSession(id: string, key: string, sessionId: string | undefined) {
     if (sessionId !== undefined) return sessionId;
 
-    return await this.host.objectRuns.marker(id, key);
+    const marker = await this.host.objectRuns.marker(id, key);
+
+    return marker === "unreadable" ? undefined : marker;
   }
 
   private async admittedSession(id: string, key: string, admission: Admission) {
@@ -1237,20 +1376,29 @@ export class Automations {
   }
 
   private async objectLive(id: string, state: Readonly<State>) {
-    const live = new Map<string, boolean>();
+    const live = new Map<string, { at: number; publicId?: string; live: boolean }>();
     const now = this.host.now();
 
     for (const run of state.runs) {
       if (run.status !== "running" || run.taskId !== undefined) continue;
 
+      const recordLive = (answer: boolean) =>
+        live.set(run.key, { at: run.at, publicId: run.publicId, live: answer });
+
       if (run.trigger === "pull_request" && run.publicId !== undefined) {
-        live.set(run.key, (await this.host.reviewOutcome(run.publicId)) === undefined);
+        recordLive((await this.host.reviewOutcome(run.publicId)) === undefined);
 
         continue;
       }
 
-      if (now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
-        live.set(run.key, true);
+      if (
+        now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS ||
+        (run.trigger === "schedule" &&
+          run.publicId === undefined &&
+          run.conversationId === undefined &&
+          now - run.at < this.host.objectRuns.scheduledRepairHorizonMs)
+      ) {
+        recordLive(true);
 
         continue;
       }
@@ -1261,7 +1409,7 @@ export class Automations {
         if (answer === undefined) continue;
 
         if (answer) {
-          live.set(run.key, true);
+          recordLive(true);
 
           continue;
         }
@@ -1274,7 +1422,7 @@ export class Automations {
           dead = false;
         }
 
-        live.set(run.key, !dead);
+        recordLive(!dead);
 
         continue;
       }
@@ -1287,7 +1435,7 @@ export class Automations {
         dead = false;
       }
 
-      live.set(run.key, !dead);
+      recordLive(!dead);
     }
 
     return live;
@@ -1359,10 +1507,16 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake() {
-    const times = Object.values(await this.index()).flatMap((entry) =>
-      entry.nextRunAt === undefined ? [] : [entry.nextRunAt],
-    );
+  async nextWake(
+    onClaimed?: (id: string, at: number, alarm: number | undefined) => void,
+    onOutstanding?: (at: number) => void,
+  ) {
+    const times = Object.entries(await this.index()).flatMap(([id, entry]) => {
+      if (entry.repairAt !== undefined) onOutstanding?.(entry.repairAt);
+      else if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt, entry.claimAlarmAt);
+
+      return entry.nextRunAt === undefined ? [] : [entry.nextRunAt];
+    });
 
     return times.length ? Math.min(...times) : undefined;
   }
@@ -1385,8 +1539,16 @@ export class Automations {
       const seen = admitted(state, key);
 
       if (seen) {
-        if (await this.host.objectRuns.enabled()) {
+        const row = state.runs.find((run) => run.key === key);
+
+        if (!seen.hosted && row?.status === "running") {
           const open = await this.host.objectRuns.marker(id, key);
+
+          if (
+            open === "unreadable" ||
+            (open !== undefined && !(await this.host.objectRuns.enabled()))
+          )
+            return { status: 503, error: "This delivery has not run yet; retry it" };
 
           if (open !== undefined) {
             const agent = await this.host.agent(state.automation);
@@ -1412,6 +1574,9 @@ export class Automations {
                 "conversationId" in resumed ? String(resumed.conversationId) : resumed.publicId,
             };
           }
+
+          if (!(await stillAdmitted(this.host.harness(), id, key, seen.sessionId)))
+            return { status: 503, error: "This delivery has not run yet; retry it" };
         }
 
         const sessionId = await this.duplicateSession(id, key, seen.sessionId);

@@ -549,6 +549,7 @@ const AGENT_RPC = [
   "githubDeliver",
   "githubThreadHost",
   "githubCreateFor",
+  "githubGetOrCreate",
   "githubPrompt",
   "githubHandoff",
 ] as const;
@@ -573,7 +574,7 @@ type AllSpies = {
   inboxSql: SqlStorage;
   inboxObject: GitHubInbox;
   transaction: Spy;
-  txCalls: { storage: unknown; op: "get" | "put" | "delete"; call: readonly unknown[] }[];
+  txCalls: { storage: unknown; op: "get" | "put" | "delete" | "list"; call: readonly unknown[] }[];
 };
 
 async function instrumentAll(threadKey: string) {
@@ -610,11 +611,14 @@ async function instrumentAll(threadKey: string) {
         if (!watched.has(prototype)) {
           watched.add(prototype);
 
-          for (const op of ["get", "put", "delete"] as const) {
+          for (const op of ["get", "put", "delete", "list"] as const) {
             const call = prototype[op];
 
             const recording = function (this: DurableObjectTransaction, ...args: never[]) {
-              txCalls.push({ storage: txStorage.get(this), op, call: args });
+              const from = txStorage.get(this);
+
+              if (op !== "list" || from === inbox.inboxStorage)
+                txCalls.push({ storage: from, op, call: args });
 
               return call.apply(this, args);
             };
@@ -737,6 +741,7 @@ function measureAll(spies: AllSpies): ThreeWay {
 
     if (op === "get") out[bucket].get.push(...keysOf(call));
     else if (op === "put") out[bucket].put.push(...putKeys(call));
+    else if (op === "list") out[bucket].list.push(listPrefix(call));
     else out[bucket].delete.push(...keysOf(call));
   }
 
@@ -827,7 +832,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "github:webhook",
       "github:connected",
       "github:accounts",
-      "github:connected",
       "credential:openai",
       "credential:anthropic",
       "credential:opencode-go",
@@ -848,8 +852,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "settings:fallback-model",
       "settings:fallback-effort",
       "settings:fallback-speed",
-      "github:connected",
-      "github:accounts",
       "github:connected",
     ],
     put: [
@@ -872,9 +874,7 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "github:webhook",
       "github:connected",
       "github:accounts",
-      "github:accounts",
       "github:repositories",
-      "github:connected",
       "pull-summary:example/project#8",
       "credential:openai",
       "credential:anthropic",
@@ -904,8 +904,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "github:accounts",
       "github:connected",
       "github:accounts",
-      "github:connected",
-      "github:accounts",
       "github:webhook",
     ],
     put: [
@@ -925,7 +923,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
   },
   list: {
     get: [
-      "chief:session",
       "settings:chief-name",
       "session-prompted-backfill",
       "session-meta:2",
@@ -961,7 +958,6 @@ const COST3: Record<
         "github:webhook",
         "github:connected",
         "github:accounts",
-        "github:connected",
         "credential:openai",
         "credential:anthropic",
         "credential:opencode-go",
@@ -973,8 +969,6 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
-        "github:connected",
-        "github:accounts",
       ],
       put: [],
       delete: [],
@@ -1054,8 +1048,7 @@ const COST3: Record<
       snapshot: 3,
       commit: 1,
       rpc: {
-        githubThreadHost: 1,
-        githubCreateFor: 1,
+        githubGetOrCreate: 1,
       },
     },
     inbox: {
@@ -1109,7 +1102,6 @@ const COST3: Record<
         "github:webhook",
         "github:connected",
         "github:accounts",
-        "github:connected",
         "credential:openai",
         "credential:anthropic",
         "credential:opencode-go",
@@ -1121,8 +1113,6 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
-        "github:connected",
-        "github:accounts",
       ],
       put: [],
       delete: [],
@@ -1165,7 +1155,7 @@ const COST3: Record<
       snapshot: 1,
       commit: 0,
       rpc: {
-        githubThreadHost: 1,
+        githubGetOrCreate: 1,
       },
     },
     inbox: {
@@ -1198,9 +1188,7 @@ const COST3: Record<
         "github:webhook",
         "github:connected",
         "github:accounts",
-        "github:accounts",
         "github:repositories",
-        "github:connected",
         "pull-summary:example/project#8",
         "credential:openai",
         "credential:anthropic",
@@ -1217,8 +1205,6 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
-        "github:connected",
-        "github:accounts",
         "credential:openai",
         "credential:anthropic",
         "credential:opencode-go",
@@ -1272,7 +1258,6 @@ const COST3: Record<
         "home:<session>",
         "session-origin:<session>",
         "chief:session",
-        "remote-facts:<session>",
       ],
       put: [
         "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1292,31 +1277,21 @@ const COST3: Record<
       snapshot: 24,
       commit: 3,
       rpc: {
-        githubThreadHost: 1,
-        githubCreateFor: 1,
+        githubGetOrCreate: 1,
         githubPrompt: 1,
         githubHandoff: 1,
       },
     },
     inbox: {
-      get: [
-        "seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "inbox:thread",
-        "inbox:drain",
-        "inbox:drain",
-      ],
+      get: ["seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "inbox:thread", "inbox:drain"],
       put: [
         "seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "inbox:thread",
         "taken:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       ],
-      delete: [
-        "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "inbox:drain",
-        "inbox:drain",
-      ],
-      list: ["pending:", "pending:", "pending:", "pending:"],
+      delete: ["pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "inbox:drain"],
+      list: ["pending:", "pending:"],
       sql: 0,
       snapshot: 0,
       commit: 0,
@@ -1387,16 +1362,15 @@ const COST3: Record<
       put: [],
       delete: [],
       list: [],
-      sql: 1,
-      snapshot: 1,
+      sql: 0,
+      snapshot: 0,
       commit: 0,
       rpc: {
-        githubThreadHost: 1,
-        githubCreateFor: 1,
+        githubGetOrCreate: 1,
       },
     },
     inbox: {
-      get: ["inbox:drain", "inbox:drain"],
+      get: ["inbox:drain"],
       put: ["inbox:drain"],
       delete: [],
       list: ["pending:", "pending:"],
@@ -1463,8 +1437,7 @@ const COST3: Record<
       snapshot: 3,
       commit: 1,
       rpc: {
-        githubThreadHost: 1,
-        githubCreateFor: 1,
+        githubGetOrCreate: 1,
       },
     },
     inbox: {
@@ -1525,7 +1498,7 @@ afterEach(async () => {
   await abortAllDurableObjects();
 });
 
-it("costs a /dolly comment webhook, with the switch off, main's work plus one switch read", async () => {
+it("costs a /dolly comment webhook, with one cold read when the switch is off", async () => {
   const spies = await instrument();
 
   expect(await hook(commentPayload)).toMatchObject({ status: 202, created: true });
@@ -1540,7 +1513,7 @@ it("costs a /dolly comment webhook, with the switch off, main's work plus one sw
   expect(thread?.threads["example/project#3"]).toMatchObject({ id: expect.any(Number) });
 }, 30_000);
 
-it("costs an automatic-review webhook, with the switch off, main's work plus one switch read", async () => {
+it("costs an automatic-review webhook, with one cold read when the switch is off", async () => {
   expect(
     await owner().automationCreate({
       name: "Review",
@@ -1585,6 +1558,8 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
   const spies = await instrumentAll(key);
 
   expect(await hook(commentPayload)).toEqual({ status: 202 });
+  expect(measureAll(spies).owner.get.filter((key) => key === "github:connected")).toHaveLength(1);
+  expect(measureAll(spies).owner.get.filter((key) => key === "github:accounts")).toHaveLength(1);
   expect(pinnedAll(measureAll(spies), [])).toEqual(COST3.createWebhook);
 
   expect(COST3.createWebhook.owner.put).toEqual([]);
@@ -2276,7 +2251,7 @@ it("holds a delivery whose session does not exist yet, and takes it on the next 
 
   const spies = await instrumentAll(key);
 
-  vi.spyOn(Agent.prototype, "githubCreateFor").mockResolvedValueOnce({ error: "not now" });
+  vi.spyOn(Agent.prototype, "githubGetOrCreate").mockResolvedValueOnce({ error: "not now" });
 
   await runInboxAlarm(key);
 

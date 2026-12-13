@@ -302,6 +302,58 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+it.each([false, true])(
+  "allows only the reply body to authorize a connection (homed: %s)",
+  async (objectHome) => {
+    const session = await startSession({ objectHome });
+    await newProject("ACME", session);
+    const url = "https://mcp.example.com/api";
+    const longerUrl = `${url}/full`;
+    const issue = await newIssue("ACME", `Connect at ${url}`);
+
+    const askToAdd = (target: string) => {
+      const model = scripted([
+        {
+          call: {
+            name: "connections",
+            arguments: () => ({ action: "add", name: "example", url: target }),
+          },
+        },
+        { say: "Checked connection" },
+      ]);
+
+      mockFetch(async (input, init) => {
+        if (String(input) === target) return new Response(null, { status: 404 });
+
+        return model(input, init);
+      });
+    };
+
+    const results = async () =>
+      (await transcript(session)).entries
+        .flatMap((entry) => entry.model ?? [])
+        .filter((message) => message.role === "toolResult")
+        .map(messageText);
+
+    for (const [body, target, allowed] of [
+      ["Please review the issue.", url, false],
+      [`${"x".repeat(599 - url.length)} ${longerUrl}`, url, false],
+      [`Please connect to ${longerUrl}`, longerUrl, true],
+    ] as const) {
+      const before = (await results()).length;
+      askToAdd(target);
+      expect((await comment("ACME", issue, body)).status).toBe(201);
+      expect(await runReplyAlarm("ACME")).toBe(true);
+      await expect.poll(async () => (await results()).length, { timeout: 20_000 }).toBe(before + 1);
+      expect((await results()).at(-1)).toContain(
+        allowed ? '"ok":true' : "add takes only a URL the owner typed",
+      );
+      await settled(session);
+    }
+  },
+  30_000,
+);
+
 it("wakes a project's owner hosted in owner, once, with the exact text", async () => {
   const session = await startSession();
   await newProject("ACME", session);
@@ -1674,6 +1726,33 @@ it("follows the clipped wake through the real issues tool beyond the oldest page
   expect(outputs.some((output) => output.includes(long) && !output.includes("Comment 149"))).toBe(
     true,
   );
+});
+
+it("arms a fallback before calling owner about a due reply", async () => {
+  const session = await startSession();
+  await newProject("ACME", session);
+  const number = await newIssue("ACME");
+  expect((await comment("ACME", number, "Check the recovery alarm")).status).toBe(201);
+
+  const at = Date.now();
+  clockAt(at);
+
+  const armed = await runInDurableObject(projectObject("ACME"), (_, state) =>
+    vi.spyOn(state.storage, "setAlarm"),
+  );
+
+  const alarms: unknown[] = [];
+
+  const reply = vi.spyOn(Agent.prototype, "trackerReply").mockImplementation(async () => {
+    alarms.push(...armed.mock.calls.flat());
+
+    return { checked: true };
+  });
+
+  spies.push(armed, reply);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(alarms).toEqual([at + 30_000]);
 });
 
 it("backs off when the claim itself fails, instead of spinning the alarm", async () => {

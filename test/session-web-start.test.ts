@@ -1,5 +1,10 @@
 import { env } from "cloudflare:workers";
-import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import {
+  SELF,
+  abortAllDurableObjects,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -445,6 +450,82 @@ it("writes one claim put before it answers, with the workspace record in it, and
   ]);
 }, 60_000);
 
+it("reads model access once for a homed web start", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const spies = await countStorage();
+
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(
+    spies.get.mock.calls.flatMap(getKeys).filter((key) => key === "credential:openai"),
+  ).toHaveLength(1);
+});
+
+it("arms the same web claim deadline once", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const alarm = await runInDurableObject(owner(), (_, state) =>
+    vi.spyOn(state.storage, "setAlarm"),
+  );
+
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(alarm.mock.calls).toHaveLength(1);
+});
+
+it("does not write homes:any again after a claim survives eviction", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  vi.spyOn(Agent.prototype, "adopt").mockRejectedValueOnce(new Error("adoption interrupted"));
+
+  const requestId = crypto.randomUUID();
+  expect((await start({ requestId })).status).toBeGreaterThanOrEqual(500);
+  expect(await stored("owner", "homes:any")).toBe(true);
+  await abortAllDurableObjects();
+
+  const spies = await countStorage();
+  expect(started(await start({ requestId }))).toHaveLength(16);
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(writesOf(spies).flat()).not.toContain("homes:any");
+});
+
+it("fires a scheduled follow-up once on a homed web session after eviction", async () => {
+  await switchWeb(true);
+  mockFetch(scripted([{ say: "Follow-up complete" }]));
+
+  const id = started(await start({ requestId: crypto.randomUUID() }));
+  const path = `https://worker/api/sessions/${id}`;
+  const when = Date.now() + 3 * 60_000;
+
+  const request = await SELF.fetch(`${path}/scheduled`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      content: "Run the scheduled follow-up",
+      at: new Date(when).toISOString(),
+      requestId: crypto.randomUUID(),
+    }),
+  });
+
+  expect(request.status).toBe(201);
+  await abortAllDurableObjects();
+  vi.spyOn(Date, "now").mockReturnValue(when + 1_000);
+  expect(await runDurableObjectAlarm(objectFor(id))).toBe(true);
+
+  const transcript = async () => (await SELF.fetch(path, { headers })).text();
+  await expect.poll(transcript, { timeout: 10_000 }).toContain("Follow-up complete");
+
+  await abortAllDurableObjects();
+  await runDurableObjectAlarm(objectFor(id));
+  const body = await transcript();
+  expect(body.match(/Run the scheduled follow-up/g)).toHaveLength(1);
+  expect(body.match(/Follow-up complete/g)).toHaveLength(1);
+  expect(await (await SELF.fetch(`${path}/scheduled`, { headers })).json()).toMatchObject({
+    scheduled: [],
+  });
+}, 30_000);
+
 it("routes a web-started session's page work through its own object", async () => {
   await switchWeb(true);
 
@@ -889,26 +970,85 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
   expect(listed.sessions?.some((session) => session.id === reader)).toBe(false);
 }, 90_000);
 
+it("replays a worker claim without identical writes, while repairing begin", async () => {
+  await switchWeb(true);
+  const parentPublicId = started(await start());
+  const requestId = crypto.randomUUID();
+
+  const retry = () =>
+    owner().createChildForSessionObject({
+      requestId,
+      spawnKey: requestId,
+      parentPublicId,
+      model: MODEL,
+      prompt: "Check the ACME API",
+      contentDigest: "same-content",
+      mode: "ask",
+      depth: 0,
+      workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "ACME" },
+    });
+
+  mockFetch(scripted([{ say: "Worker repaired" }]));
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const begin = vi
+    .spyOn(Agent.prototype, "begin")
+    .mockResolvedValueOnce({ error: "begin interrupted" });
+
+  await expect(retry()).resolves.toEqual({ error: "begin interrupted" });
+  await abortAllDurableObjects();
+  const spies = await countStorage();
+  const answered = await retry();
+
+  expect(answered).toMatchObject({ publicId: expect.any(String) });
+  expect(begin).toHaveBeenCalledTimes(2);
+  expect(
+    writesOf(spies)
+      .flat()
+      .filter((key) => /^(spawn:|home:|child-parent:|child-branch:)/.test(key)),
+  ).toEqual([]);
+
+  if (!("publicId" in answered)) throw new Error("Worker replay did not return its public ID");
+
+  const key = homeKey(answered.publicId);
+  await runInDurableObject(owner(), (_, state) => state.storage.put(key, "incorrect-home"));
+  spies.put.mockClear();
+
+  expect(await retry()).toEqual(answered);
+  expect(await stored("owner", key)).toBe(sessionObjectNameOf(answered.publicId));
+  expect(
+    writesOf(spies)
+      .flat()
+      .filter((key) => /^(spawn:|home:|child-parent:|child-branch:)/.test(key)),
+  ).toEqual([key]);
+});
+
 it("spawns a worker into an object of its own and keeps ask_owner", async () => {
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
-  mockFetch(
-    scripted([
-      {
-        call: {
-          name: "spawn_task",
-          arguments: () => ({ prompt: "Read the API's billing module", mode: "ask" }),
-        },
+  const orchestrator = scripted([
+    {
+      call: {
+        name: "spawn_task",
+        arguments: () => ({ prompt: "Read the API's billing module", mode: "ask" }),
       },
-      {
-        call: {
-          name: "ask_owner",
-          arguments: () => ({ question: "Should the API stay on one workspace?" }),
-        },
+    },
+    {
+      call: {
+        name: "ask_owner",
+        arguments: () => ({ question: "Should the API stay on one workspace?" }),
       },
-      { say: "Spawned, and asked" },
-    ]),
-  );
+    },
+    { say: "Spawned, and asked" },
+  ]);
+
+  const worker = scripted([{ say: "Read the billing module" }]);
+
+  mockFetch(async (input, init) => {
+    const body = await new Response(init?.body).text();
+
+    return (body.includes("You are an orchestrator") ? orchestrator : worker)(input, init);
+  });
 
   const before = new Set(await keysOf("owner"));
   const id = started(await start({ orchestrator: true }));
