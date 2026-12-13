@@ -6297,3 +6297,371 @@ it("does not retire an aged schedule when repair places its marker before record
   expect(await runsOf(automation.id)).toHaveLength(1);
   expect(requests).toHaveLength(1);
 });
+
+it.each([
+  { scenario: "a coincident one-off consumes its deadline", skew: 0 },
+  { scenario: "the initial watchdog clock advances before a failed retarget write", skew: 1 },
+])("recovers an interrupted legacy claim when $scenario", async ({ skew }) => {
+  const requests = model(() => answer("Recovered legacy run"));
+  await switchOn();
+
+  const due = Date.now() + 120_000;
+  const claimedAt = due + 1_000;
+  const claimAlarmAt = claimedAt + 30_000;
+
+  const legacy = await create({
+    name: "Legacy claim",
+    prompt: "Recover once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  const coincident = await create({
+    name: "Coincident one-off",
+    prompt: "Consume this schedule",
+    runAt: new Date(claimAlarmAt).toISOString(),
+  });
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(claimedAt);
+
+  await runInDurableObject(owner(), async (agent) => {
+    agent["automationWake"] = undefined;
+
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    try {
+      await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    } finally {
+      start.mockRestore();
+    }
+
+    await agent["harness"].commit(async (tx) => {
+      const index = await tx.doc(AutomationIndex);
+      const entry = index.automations[legacy.id];
+
+      expect(entry).toMatchObject({ claimedAt, claimAlarmAt });
+      delete entry?.repairAt;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await abortAllDurableObjects();
+  clock.mockReturnValue(claimedAt + 511_000);
+
+  const attempts: number[] = [];
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    expect(await state.storage.getAlarm()).toBe(claimAlarmAt);
+
+    const host = agent["automations"]["host"];
+    const select = host.agent;
+
+    const agentFor = vi
+      .spyOn(host, "agent")
+      .mockImplementation((automation) =>
+        automation.id === coincident.id
+          ? Promise.resolve({ error: "fixture refused admission" })
+          : select(automation),
+      );
+
+    const repair = agent["repairAutomationAlarm"];
+
+    agent["repairAutomationAlarm"] = async () => {
+      throw new Error("interrupted before legacy repair");
+    };
+
+    const harness = agent["harness"];
+    const wake = harness.wake.bind(harness);
+    const setAlarm = state.storage.setAlarm.bind(state.storage);
+
+    await state.storage.deleteAlarm();
+
+    const advance = vi.spyOn(harness, "wake").mockImplementationOnce(() => {
+      clock.mockReturnValue(claimedAt + 511_000 + skew);
+
+      return wake();
+    });
+
+    const writes = vi.spyOn(state.storage, "setAlarm").mockImplementation((at, options) => {
+      attempts.push(Number(at));
+
+      if (skew && attempts.length > 1)
+        return Promise.reject(new Error("second alarm write interrupted"));
+
+      return setAlarm(at, options);
+    });
+
+    try {
+      await expect(
+        agent.alarm({ scheduledTime: claimAlarmAt, isRetry: false, retryCount: 0 }),
+      ).rejects.toThrow();
+    } finally {
+      writes.mockRestore();
+      advance.mockRestore();
+      agentFor.mockRestore();
+      agent["repairAutomationAlarm"] = repair;
+    }
+  });
+
+  expect((await runsOf(coincident.id))[0]?.status).toBe("failed");
+  expect((await runsOf(legacy.id))[0]?.status).toBe("running");
+  const replacement = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  await abortAllDurableObjects();
+  const restored = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  expect(restored).toBe(replacement);
+  expect(attempts).toEqual([claimedAt + 571_000 + skew]);
+
+  if (restored === null) throw new Error("Legacy repair lost its alarm across eviction");
+  await alarmAt(Math.max(Date.now(), restored));
+  await expect.poll(async () => (await runsOf(legacy.id))[0]?.status).toBe("succeeded");
+  expect(requests).toHaveLength(1);
+});
+
+it("keeps the committed deadline when a stalled automation save cannot rearm", async () => {
+  const requests = model(() => answer("Run at the saved deadline"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const clock = vi.spyOn(Date, "now");
+
+  const alarm = await runInDurableObject(owner(), async (agent, state) => {
+    const host = agent["automations"]["host"];
+    const prearm = host.prearm;
+
+    const pause = vi.spyOn(host, "prearm").mockImplementationOnce(async (at) => {
+      const lease = await prearm(at);
+
+      expect(await state.storage.getAlarm()).toBe(due);
+      clock.mockReturnValue(due + 1);
+      await state.storage.deleteAlarm();
+      await agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+
+      return lease;
+    });
+
+    const fail = vi.spyOn(host, "rearm").mockRejectedValueOnce(new Error("save rearm interrupted"));
+
+    try {
+      await expect(
+        agent.automationCreate({
+          name: "Stalled save",
+          prompt: "Run once",
+          runAt: new Date(due).toISOString(),
+        }),
+      ).rejects.toThrow("save rearm interrupted");
+    } finally {
+      fail.mockRestore();
+      pause.mockRestore();
+    }
+
+    const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+    expect(Object.values(index?.automations ?? {}).map((entry) => entry.nextRunAt)).toEqual([due]);
+
+    return await state.storage.getAlarm();
+  });
+
+  expect(alarm).toBe(due);
+
+  if (alarm === null) throw new Error("Committed save lost its alarm");
+  await abortAllDurableObjects();
+  await alarmAt(Math.max(alarm, Date.now()));
+  const automations = await owner().automationsList();
+  const [saved] = automations;
+
+  if (saved === undefined) throw new Error("Missing committed automation");
+  await expect
+    .poll(async () => (await runsOf(saved.id)).map((run) => run.status))
+    .toEqual(["succeeded"]);
+  expect(requests).toHaveLength(1);
+});
+
+it("does not rearm a consumed deadline when an unrelated future save commits mid-dispatch", async () => {
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const futureAt = due + 180_000;
+
+  const old = await create({
+    name: "Due run",
+    prompt: "Consume once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(due + 1);
+
+  const written = await runInDurableObject(owner(), async (agent, state) => {
+    expect(await state.storage.getAlarm()).toBe(due);
+    await state.storage.deleteAlarm();
+
+    const automations = agent["automations"];
+    const fire = automations.fireDue.bind(automations);
+
+    const save = vi.spyOn(automations, "fireDue").mockImplementationOnce(async () => {
+      const created = await agent.automationCreate({
+        name: "Future run",
+        prompt: "Run later",
+        runAt: new Date(futureAt).toISOString(),
+      });
+
+      expect(created).toHaveProperty("id");
+
+      return await fire();
+    });
+
+    const reject = vi
+      .spyOn(automations["host"], "agent")
+      .mockResolvedValueOnce({ error: "fixture refused admission" });
+
+    const writes = vi.spyOn(state.storage, "setAlarm");
+
+    try {
+      await agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+      expect(await state.storage.getAlarm()).toBe(futureAt);
+
+      return writes.mock.calls.map(([at]) => Number(at));
+    } finally {
+      save.mockRestore();
+      reject.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  expect((await runsOf(old.id)).map((run) => run.status)).toEqual(["failed"]);
+  expect(written).toEqual([due + 60_001, futureAt]);
+});
+
+it("dispatches an unrelated alarm and resumes the harness while a scheduled save commit stalls", async () => {
+  const due = Date.now() + 120_000;
+  const futureAt = due + 180_000;
+  const clock = vi.spyOn(Date, "now");
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    await state.storage.setAlarm(due);
+
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const harness = agent["harness"];
+    const commit = harness.commit.bind(harness);
+
+    const stall = vi.spyOn(harness, "commit").mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+
+      return await commit(...args);
+    });
+
+    const resume = vi.spyOn(harness, "resume");
+    const fire = vi.spyOn(agent["automations"], "fireDue");
+
+    const save = agent.automationCreate({
+      name: "Slow commit",
+      prompt: "Run later",
+      runAt: new Date(futureAt).toISOString(),
+    });
+
+    await entered.promise;
+    clock.mockReturnValue(due + 1);
+    await state.storage.deleteAlarm();
+    const dispatch = agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+
+    try {
+      await vi.waitFor(() => {
+        expect(resume).toHaveBeenCalled();
+        expect(fire).toHaveBeenCalled();
+      });
+    } finally {
+      release.resolve();
+      await Promise.all([dispatch, save]);
+      stall.mockRestore();
+      resume.mockRestore();
+      fire.mockRestore();
+    }
+
+    expect(await save).toHaveProperty("id");
+    expect(await state.storage.getAlarm()).toBe(futureAt);
+  });
+});
+
+it("backs off repeated interrupted legacy repairs across owner eviction", async () => {
+  model(() => answer("Recovered legacy run"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const claimedAt = due + 1_000;
+  const claimAlarmAt = claimedAt + 30_000;
+
+  const legacy = await create({
+    name: "Legacy retry",
+    prompt: "Recover once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(claimedAt);
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    agent["automationWake"] = undefined;
+
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    try {
+      await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    } finally {
+      start.mockRestore();
+    }
+
+    await agent["harness"].commit(async (tx) => {
+      const index = await tx.doc(AutomationIndex);
+      const entry = index.automations[legacy.id];
+
+      expect(entry).toMatchObject({ claimedAt, claimAlarmAt });
+      delete entry?.repairAt;
+    }, BACKGROUND_CONTEXT);
+    await state.storage.put("draft-watch:next", claimAlarmAt);
+    await state.storage.setAlarm(claimAlarmAt);
+  });
+
+  const attempts: { next: number; now: number }[] = [];
+  let scheduledTime = claimAlarmAt;
+
+  for (let retry = 0; retry < 3; retry++) {
+    await abortAllDurableObjects();
+    const now = Math.max(claimedAt + 511_000, scheduledTime + 1);
+
+    clock.mockReturnValue(now);
+
+    const next = await runInDurableObject(owner(), async (agent, state) => {
+      expect(await state.storage.getAlarm()).toBe(scheduledTime);
+      const put = state.storage.put.bind(state.storage);
+
+      const fail = vi.spyOn(state.storage, "put").mockImplementation((key, value) => {
+        if (Object.is(key, "draft-watch:next"))
+          return Promise.reject(new Error("draft watch write interrupted"));
+
+        return put(key, value);
+      });
+
+      try {
+        await state.storage.deleteAlarm();
+        await expect(agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 })).rejects.toThrow(
+          "draft watch write interrupted",
+        );
+
+        return await state.storage.getAlarm();
+      } finally {
+        fail.mockRestore();
+      }
+    });
+
+    if (next === null) throw new Error("Interrupted repair lost its alarm");
+    attempts.push({ next, now });
+    scheduledTime = next;
+  }
+
+  expect(attempts.map(({ next, now }) => next - now)).toEqual([60_000, 60_000, 60_000]);
+  await abortAllDurableObjects();
+  clock.mockReturnValue(scheduledTime);
+  expect(await runDurableObjectAlarm(owner())).toBe(true);
+  await expect.poll(async () => (await runsOf(legacy.id))[0]?.status).toBe("succeeded");
+});
