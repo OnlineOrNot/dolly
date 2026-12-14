@@ -695,6 +695,10 @@ export type ApiBody = {
 
   text?: string;
 
+  base?: string | null;
+  reason?: string;
+  revision?: string;
+
   number?: number;
 
   code?: string;
@@ -1037,6 +1041,7 @@ export class RequestError extends Error {
     message: string,
     readonly status: number,
     readonly code?: string,
+    readonly responseText?: string,
   ) {
     super(message);
   }
@@ -1047,6 +1052,7 @@ export async function request(
   body?: ApiBody,
   signal?: AbortSignal,
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = body ? "POST" : "GET",
+  cache?: RequestCache,
 ) {
   const headers = new Headers();
 
@@ -1056,6 +1062,7 @@ export async function request(
     method,
     headers,
     signal,
+    cache,
     credentials: "same-origin",
     redirect: "error",
   };
@@ -1091,6 +1098,7 @@ export async function request(
       message ?? `Request failed (${response.status}). Check your connection.`,
       response.status,
       code,
+      response.status === 409 ? text : undefined,
     );
 
     if (sessionRevoked(error)) reportSignedOut();
