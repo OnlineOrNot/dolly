@@ -11513,7 +11513,17 @@ export class Agent extends DurableObject<Env> {
               const resolved = await resolveAttachments(
                 this.env.SCREENSHOTS,
                 repairToolDeclarations(input),
-              );
+                { signal: context.abortSignal },
+              ).catch(() => undefined);
+
+              context.abortSignal?.throwIfAborted();
+
+              if (resolved === undefined)
+                return {
+                  messages: this.instructionRequests.refuse(
+                    "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+                  ),
+                };
 
               return {
                 messages: unscoped
@@ -11521,6 +11531,8 @@ export class Agent extends DurableObject<Env> {
                   : this.instructionRequests.allow(resolved, request.fullPrompt),
               };
             } catch (error) {
+              if (context.abortSignal?.aborted && error === context.abortSignal.reason) throw error;
+
               const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
 
               if (refusal !== undefined)

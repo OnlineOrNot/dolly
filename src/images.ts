@@ -70,12 +70,44 @@ const DEFAULT_BUDGET = {
   pages: MAX_DOCUMENT_PAGES,
 };
 
+async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal | undefined) {
+  signal?.throwIfAborted();
+
+  try {
+    return await bucket.head(key);
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      (!("code" in error && error.code === 10058) &&
+        error.message !==
+          "head: Reduce your rate of simultaneous reads on the same object. (10058)")
+    )
+      throw error;
+
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+
+      const timer = setTimeout(finish, 50 + Math.floor(Math.random() * 101));
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+    signal?.throwIfAborted();
+
+    return bucket.head(key);
+  }
+}
+
 export async function resolveAttachments(
   bucket: R2Bucket,
   messages: readonly Message[],
-  budget: Partial<typeof DEFAULT_BUDGET> = {},
+  options: Partial<typeof DEFAULT_BUDGET> & { signal?: AbortSignal } = {},
 ): Promise<Message[]> {
-  let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...budget };
+  let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...options };
+  const { signal } = options;
 
   let full = false;
 
@@ -86,7 +118,7 @@ export async function resolveAttachments(
 
     if (!required && full) return { type: "text", text: omittedDocument(attached.name) };
 
-    const head = await bucket.head(attached.reference.slice(5));
+    const head = await headAttachment(bucket, attached.reference.slice(5), signal);
 
     if (!head) return { type: "text", text: missingDocument(attached.name) };
 
@@ -118,7 +150,7 @@ export async function resolveAttachments(
 
     const key = block.data.slice(5);
 
-    const head = await bucket.head(key);
+    const head = await headAttachment(bucket, key, signal);
 
     if (!head) throw new Error("Screenshot is missing from R2");
 
