@@ -488,7 +488,24 @@ test("an acknowledged send keeps its sidebar row on remount without certifying i
   await expect.poll(async () => (await cached())?.proof?.version).toBe(40);
 });
 
-for (const width of [1440, 390]) {
+test("shows the full desktop model label when there is room", async ({ page }) => {
+  await mock(page, { entries: [], docs: {} });
+  await page.route("**/api/sessions?scope=active", (route) =>
+    route.fulfill({ json: [{ ...session, model: "gpt-6.3-astra", thinkingLevel: "medium" }] }),
+  );
+
+  const { composer } = await open(page, 1440);
+
+  const model = composer.getByRole("button", { name: "Model: GPT-6.3 Astra, effort: Medium" });
+  const label = model.locator(".model-control-model");
+  await expect(label).toHaveText("GPT-6.3 Astra");
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+  expect(await label.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+});
+
+for (const width of [1280, 440, 390, 360]) {
   test(`keeps New task after a 409 and returns to Continue after one accepted send at ${width}px`, async ({
     page,
   }) => {
@@ -499,31 +516,172 @@ for (const width of [1440, 390]) {
       ++attempts === 1 ? { status: 409, error: reason } : undefined,
     );
 
+    await page.route("**/api/sessions?scope=active", (route) =>
+      route.fulfill({
+        json: [
+          {
+            ...session,
+            model: "gpt-6.3-astra",
+            thinkingLevel: "xhigh",
+            speed: "fast",
+            orchestrator: true,
+            workerModel: "gpt-6.2-sol",
+          },
+        ],
+      }),
+    );
+    await page.route("**/api/sessions/*/scheduled", (route) =>
+      route.fulfill({
+        json: {
+          scheduled: [
+            {
+              id: "1",
+              at: new Date(Date.now() + 60_000).toISOString(),
+              prompt: "Check CI",
+              source: "owner",
+            },
+          ],
+        },
+      }),
+    );
+
     const { prompt, composer, send, pending } = await open(page, width);
-    const mode = composer.locator('select[aria-label="Task mode"]');
-    await expect(mode).toHaveValue("continue");
-    await mode.evaluate((element) => {
-      if (!(element instanceof HTMLSelectElement)) throw new Error("Task control is not a select");
-      element.value = "new";
-      element.dispatchEvent(new Event("change", { bubbles: true }));
+
+    const mode = composer.getByRole("button", { name: "New task", exact: true });
+    const newTask = composer.getByRole("button", { name: "Send new task", exact: true });
+    const draft = "Separate task\nCheck the sample release notes.";
+    await prompt.fill(draft);
+    await expect(
+      composer.getByRole("button", { name: "Send later (1 scheduled)", exact: true }),
+    ).toBeVisible();
+
+    const model = composer.getByRole("button", {
+      name: /Model: GPT-6.3 Astra, effort: Extra high, fast\. Workers:/,
     });
-    await expect(mode).toHaveValue("new");
-    const newTask = composer.getByRole("button", { name: "Send new task" });
-    await prompt.fill("Separate task");
+
+    await expect(model).toBeVisible();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+    });
+
+    async function checkLabels() {
+      for (const selector of [
+        ".model-control-model",
+        ".model-control-effort",
+        ".model-control-workers",
+      ]) {
+        const label = model.locator(selector);
+
+        const overflow = await label.evaluate(
+          (element) => element.scrollWidth - element.clientWidth,
+        );
+
+        expect({ selector, fits: overflow <= 0 }).toEqual({ selector, fits: true });
+      }
+    }
+
+    await checkLabels();
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
+    await expect(mode).toHaveAttribute("aria-description", "Current mode: Continue.");
+    await mode.press("Space");
+    await expect(mode).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      mode.locator(width <= 410 ? ".composer-task-mode-short" : ".composer-task-mode-full"),
+    ).toBeVisible();
+    await checkLabels();
+    await expect(mode).toBeFocused();
+    await expect(mode).toHaveCSS("outline-style", "solid");
+    await mode.press("Enter");
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
+    expect(fixture.sent).toHaveLength(0);
+
+    async function checkToolbar() {
+      const boxes = await composer.locator(".composer-toolbar").evaluate((element) => {
+        const row = element.getBoundingClientRect();
+
+        return Array.from(element.querySelectorAll("button")).map((button) => {
+          const box = button.getBoundingClientRect();
+
+          return {
+            width: box.width,
+            height: box.height,
+            top: box.top,
+            within: box.left >= row.left && box.right <= row.right,
+          };
+        });
+      });
+
+      expect(boxes).toHaveLength(5);
+      expect(
+        boxes.every(
+          (box) => box.within && box.top === boxes[0]?.top && box.width >= 44 && box.height >= 44,
+        ),
+      ).toBe(true);
+    }
+
+    if (width < 500) await checkToolbar();
+    await mode.click();
+    await mode.locator("svg").click();
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
+    await mode.click();
+    await expect(mode).toHaveAttribute("aria-pressed", "true");
+
+    if (width < 500) {
+      await checkToolbar();
+      await expect(composer.locator(".model-control-fast")).toBeVisible();
+      await expect(composer.locator(".model-control-workers-icon")).toBeVisible();
+    }
+
+    if (width === 360) {
+      await composer.locator('input[type="file"]').setInputFiles({
+        name: "release-notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("Example release checklist"),
+      });
+      await expect(
+        composer.getByRole("button", { name: "Remove release-notes.txt" }),
+      ).toBeVisible();
+      await checkToolbar();
+      await checkLabels();
+      fixture.push({ entries: [], docs: { "pi.live": { run: {} } } });
+
+      const stop = composer.getByRole("button", { name: "Stop agent" });
+      await expect(stop).toBeVisible();
+      await checkLabels();
+      const stopTop = await stop.evaluate((element) => element.getBoundingClientRect().top);
+
+      expect(await newTask.evaluate((element) => element.getBoundingClientRect().top)).toBe(
+        stopTop,
+      );
+      expect(await mode.evaluate((element) => element.getBoundingClientRect().top)).toBe(stopTop);
+      expect(
+        await model.evaluate((element) => element.getBoundingClientRect().bottom),
+      ).toBeLessThanOrEqual(stopTop);
+    }
+
     await newTask.click();
     await expect(pending).toHaveCount(1);
     await expect.poll(() => fixture.sent.length).toBe(1);
     await expect(mode).toBeDisabled();
     fixture.gates[0].release();
     await expect(page.getByText(reason)).toBeVisible();
-    await expect(prompt).toHaveValue("Separate task");
-    await expect(mode).toHaveValue("new");
+    await expect(prompt).toHaveValue(draft);
+    await expect(mode).toHaveAttribute("aria-pressed", "true");
+
+    if (width === 360) {
+      fixture.push({ entries: [], docs: {} });
+      await expect(composer.getByRole("button", { name: "Stop agent" })).toHaveCount(0);
+      await expect(
+        composer.getByRole("button", { name: "Remove release-notes.txt" }),
+      ).toBeVisible();
+    }
+
     await newTask.click();
     await expect.poll(() => fixture.sent.length).toBe(2);
     expect(fixture.sent[1]).toEqual(fixture.sent[0]);
     expect(fixture.sent[1]?.taskMode).toBe("new");
     fixture.gates[1].release();
-    await expect(mode).toHaveValue("continue");
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
     await prompt.fill("Continue this task");
     await send.click();
     await expect.poll(() => fixture.sent.length).toBe(3);
