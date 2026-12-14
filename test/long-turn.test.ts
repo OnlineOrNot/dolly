@@ -1,3 +1,7 @@
+import { CiWaits } from "../src/ci-wait";
+import { Children } from "../src/coordination";
+import { ScheduledPrompts } from "../src/schedule";
+import { RecentTaskDeliveries, TaskLedger } from "../src/task-state";
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -205,11 +209,16 @@ async function claudeSession(orchestrator = false) {
   return (await created.json<{ id: string }>()).id;
 }
 
-async function prompt(id: string, content = "Explore", steer = false) {
+async function prompt(id: string, content = "Explore", steer = false, taskMode?: "new") {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ content, requestId: crypto.randomUUID(), ...(steer && { steer }) }),
+    body: JSON.stringify({
+      content,
+      requestId: crypto.randomUUID(),
+      taskMode,
+      ...(steer && { steer }),
+    }),
   });
 
   expect(sent.status).toBe(202);
@@ -1782,7 +1791,7 @@ it("fences warm requests independently for two conversations sharing the owner h
 });
 
 it.each([false, true])(
-  "isolates a manual compaction request and discards its in-flight summary after reset (own object=%s)",
+  "isolates a manual compaction request and discards its in-flight summary after New task (own object=%s)",
   async (remote) => {
     if (remote)
       await env.AGENT.getByName("owner").setSessionObjects(false, undefined, {
@@ -1791,7 +1800,6 @@ it.each([false, true])(
 
     const old = "SENTINEL_MANUAL_COMPACTION_OLD";
     const ghost = "SENTINEL_STALE_COMPACTION_SUMMARY";
-    const fresh = "SENTINEL_MANUAL_COMPACTION_NEW";
     const delayed = Promise.withResolvers<void>();
     const filler = "large answer ".repeat(3000);
 
@@ -1809,7 +1817,7 @@ it.each([false, true])(
     const scope = instructions.scopeKeyForAddress(remote ? id : String(local));
 
     if (scope === undefined) throw new Error("Expected a scope address");
-    const base = await editInstruction(id, "global", "AGENTS", null, old);
+    await editInstruction(id, "global", "AGENTS", null, old);
     await editInstruction(id, scope, "NOTES", null, old);
     await prompt(id, "First range entry");
     await finished(id, "Answer 1");
@@ -1830,25 +1838,34 @@ it.each([false, true])(
     await expect.poll(() => requests.length).toBe(3);
     expect(occurrences(requests[2], old)).toBe(0);
     expect(JSON.stringify(requests[2])).toContain("context summarization assistant");
-    const reset = await instructionStatus(id, "reset");
-    expect(reset).toEqual({ status: "applied", epoch: 1, appliedAt: expect.any(Number) });
-    await editInstruction(id, "global", "AGENTS", base, fresh);
-    delayed.resolve();
+
+    try {
+      const started = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          content: "Boundary while compacting",
+          requestId: crypto.randomUUID(),
+          taskMode: "new",
+        }),
+      });
+
+      expect(started.status).toBe(202);
+      await finished(id, "Answer 4");
+    } finally {
+      delayed.resolve();
+    }
+
     await runInDurableObject(agent, (instance) =>
       instance["harness"].waitForTask(task, BACKGROUND_CONTEXT),
     );
-    await prompt(id, "After discarded summary");
-    await finished(id, "Answer 4");
     expect(requests).toHaveLength(4);
-    expect(await instructionStatus(id)).toMatchObject({
-      epoch: reset.epoch + 1,
-      cause: "policy",
-      lastReset: { epoch: reset.epoch, appliedAt: reset.appliedAt },
-    });
+    expect(await instructionStatus(id)).toMatchObject({ epoch: 1, cause: "reset" });
     expect(occurrences(requests[0], old)).toBe(2);
     expect(occurrences(requests[1], old)).toBe(2);
-    expect(occurrences(requests[3], old)).toBe(0);
-    expect(occurrences(requests[3], fresh)).toBe(1);
+    expect(occurrences(requests[3], old)).toBe(1);
+    expect(JSON.stringify(requests[3])).not.toContain("First range entry");
+    expect(JSON.stringify(requests[3])).not.toContain(filler);
     expect(occurrences(requests[3], ghost)).toBe(0);
     expect(JSON.stringify((await readSession(id)).entries)).not.toContain(ghost);
   },
@@ -2074,6 +2091,7 @@ it.each([false, true])(
     });
     expect(requests).toHaveLength(3);
     expect(JSON.stringify(requests[2])).toContain("context summarization assistant");
+
     expect(requests.map((payload) => occurrences(payload, privatePolicy))).toEqual([0, 0, 0]);
     expect(heads).not.toHaveBeenCalled();
     expect(
@@ -2371,9 +2389,9 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
   const parentGate = Promise.withResolvers<void>();
 
   const requests = capturePolicyPayloads(async (round) => {
-    if (round === 2) await childGate.promise;
+    if (round === 3) await childGate.promise;
 
-    if (round === 3) {
+    if (round === 4) {
       await parentGate.promise;
 
       return claude(
@@ -2398,9 +2416,12 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
 
   if (local === undefined) throw new Error("Leader not found");
   const scope = instructions.scopeKeyForLocal(local);
+  await prompt(id, "Start an explicit task", false, "new");
+  await finished(id, "Answer 1");
+
   const note = await editInstruction(id, scope, "NOTES", null, old, "agent");
   await prompt(id, "Prompt before notes edit");
-  await finished(id, "Answer 1");
+  await finished(id, "Answer 2");
   const epoch = await instructionStatus(id);
 
   const child = await owner.spawnChild(id, {
@@ -2411,28 +2432,92 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
   if (child === undefined || "error" in child) throw new Error(JSON.stringify(child));
 
   try {
-    await expect.poll(() => requests.length).toBe(2);
+    await expect.poll(() => requests.length).toBe(3);
 
     const wait = await runInDurableObject(owner, (agent) =>
       agent["ciWaiter"].waitFor(local, { kind: "session_turn", session_id: child.id }),
     );
 
     if (!("id" in wait)) throw new Error(JSON.stringify(wait));
+
+    const scopedReads = await runInDurableObject(owner, (agent) => {
+      const reads = vi.spyOn(agent["harness"], "snapshot");
+      const prepare = agent["prepareInstructionRequest"].bind(agent);
+      const storage = vi.spyOn(agent["ctx"].storage, "get");
+
+      const scopedReads: { live: number; documents: number[]; pulls: number; issues: number }[] =
+        [];
+
+      let issues = 0;
+
+      agent["taskTrackerLinks"] = async () => {
+        issues++;
+        throw new Error("Tracker unavailable in this fixture");
+      };
+
+      agent["prepareInstructionRequest"] = async (...args) => {
+        const first = reads.mock.calls.length;
+        const firstGet = storage.mock.calls.length;
+        const firstIssue = issues;
+        const result = await prepare(...args);
+        const [id, , , context] = args;
+
+        if (id === local) {
+          const count = (
+            token:
+              | typeof LiveDoc
+              | typeof Children
+              | typeof CiWaits
+              | typeof ScheduledPrompts
+              | typeof RecentTaskDeliveries,
+          ) =>
+            reads.mock.calls
+              .slice(first)
+              .filter(
+                ([doc, readId, readContext]) =>
+                  Object.is(doc, token) && Object.is(readId, id) && Object.is(readContext, context),
+              ).length;
+
+          scopedReads.push({
+            live: count(LiveDoc),
+            documents: [Children, CiWaits, ScheduledPrompts, RecentTaskDeliveries].map(count),
+            pulls: storage.mock.calls
+              .slice(firstGet)
+              .filter(([keys]) => Array.isArray(keys) && keys.includes(`session-created-pr:${id}`))
+              .length,
+            issues: issues - firstIssue,
+          });
+        }
+
+        return result;
+      };
+
+      return scopedReads;
+    });
+
     await prompt(id, "Prompt spanning the notes edit");
-    await expect.poll(() => requests.length).toBe(3);
+    await expect.poll(() => requests.length).toBe(4);
     await editInstruction(id, scope, "NOTES", note, fresh, "agent");
     parentGate.resolve();
-    await finished(id, "Answer 4");
+    await finished(id, "Answer 5");
     expect(await instructionStatus(id)).toEqual(epoch);
     expect(
       await runInDurableObject(owner, (agent) => agent["ciWaiter"].current(local)),
     ).toMatchObject({ id: wait.id });
     expect(live(await readSession(child.id))?.run).toBeDefined();
-    expect(requests).toHaveLength(4);
-    expect(requests.map((payload) => occurrences(payload, old))).toEqual([1, 0, 1, 0]);
-    expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 1]);
-    expect(JSON.stringify(requests[3])).toContain("Prompt before notes edit");
-    expect(JSON.stringify(requests[3])).toContain("tool_result");
+    expect(requests).toHaveLength(5);
+    expect(scopedReads).toEqual([
+      { live: 1, documents: [1, 1, 1, 1], pulls: 1, issues: 1 },
+      { live: 1, documents: [0, 0, 0, 0], pulls: 0, issues: 0 },
+    ]);
+    const degraded = JSON.stringify(requests[3]);
+
+    expect(degraded).toContain('\\"unavailable\\":[\\"issues\\"]');
+    expect(degraded).not.toContain('\\"issues\\":');
+    expect(requests.map((payload) => occurrences(payload, old))).toEqual([0, 1, 0, 1, 0]);
+    expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 0, 1]);
+    expect(JSON.stringify(requests[4])).toContain("Prompt before notes edit");
+    expect(JSON.stringify(requests[4])).toContain("tool_result");
     expect(JSON.stringify((await readSession(id)).entries)).not.toContain(fresh);
     expect((await instructionStatus(id, "reset")).status).toBe("applied");
     expect(
@@ -2444,7 +2529,141 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     parentGate.resolve();
   }
 
-  await finished(child.id, "Answer 2");
+  await finished(child.id, "Answer 3");
+});
+
+it("shares one task-state deadline across the restricted epoch, run, and parallel sections", async () => {
+  const gate = Promise.withResolvers<void>();
+
+  const requests = capturePolicyPayloads(async () => {
+    await gate.promise;
+
+    return claude([{ type: "text", text: "Slow projection checked" }], "end_turn");
+  });
+
+  const owner = env.AGENT.getByName("owner");
+  const id = await claudeSession(true);
+  const local = await runInDurableObject(owner, (agent) => agent["conversationOf"](id));
+
+  if (local === undefined) throw new Error("Missing conversation");
+
+  try {
+    await prompt(id, "Open run for slow projection", false, "new");
+    await expect.poll(() => requests.length).toBe(1);
+    await runInDurableObject(owner, async (agent) => {
+      const harness = agent["harness"];
+      const snapshot = harness.snapshot;
+
+      harness.snapshot = new Proxy(snapshot, {
+        async apply(read, receiver, args: Parameters<typeof snapshot>) {
+          const [token] = args;
+
+          if (
+            Object.is(token, InstructionContext) ||
+            Object.is(token, LiveDoc) ||
+            Object.is(token, Children)
+          ) {
+            const delay = Object.is(token, Children) ? 1_100 : 525;
+
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          }
+
+          return read.bind(receiver)(...args);
+        },
+      });
+
+      try {
+        const start = performance.now();
+        const messages = await agent["prepareUnscopedTaskRequest"](local, [], BACKGROUND_CONTEXT);
+        const elapsed = performance.now() - start;
+
+        expect(elapsed).toBeGreaterThanOrEqual(1_450);
+        expect(elapsed).toBeLessThan(1_800);
+        expect(messages[0]).toMatchObject({
+          content: expect.stringContaining('"unavailable":["children"]'),
+        });
+        expect(messages[0]).toMatchObject({ content: expect.stringContaining('"waits":[]') });
+        expect(messages[0]).not.toMatchObject({ content: expect.stringContaining('"children":') });
+      } finally {
+        harness.snapshot = snapshot;
+      }
+    });
+  } finally {
+    gate.resolve();
+  }
+
+  await finished(id, "Slow projection checked");
+});
+
+it("distinguishes a rejected tracker origin lookup from an explicit denial in task state", async () => {
+  const owner = env.AGENT.getByName("owner");
+  const id = await claudeSession(true);
+  const local = await runInDurableObject(owner, (agent) => agent["conversationOf"](id));
+
+  if (local === undefined) throw new Error("Missing conversation");
+
+  await runInDurableObject(owner, async (agent) => {
+    const origin = agent["sessionOrigin"];
+
+    const project = () => agent["projectTaskState"](local, "test-task", BACKGROUND_CONTEXT, true);
+
+    try {
+      agent["sessionOrigin"] = async () => {
+        throw new Error("Origin unavailable in this fixture");
+      };
+
+      const unavailable = await project();
+
+      expect(unavailable).toContain('"unavailable":["issues"]');
+      expect(unavailable).not.toContain('"issues":');
+      expect((await agent["issuesActor"](local))?.canRead).toBe(false);
+      agent["sessionOrigin"] = async () => ({ kind: "github", review: true });
+
+      const denied = await project();
+
+      expect(denied).toContain('"unavailable":[]');
+      expect(denied).not.toContain('"issues":');
+    } finally {
+      agent["sessionOrigin"] = origin;
+    }
+  });
+});
+
+it("marks issues unavailable when the remote owner origin RPC rejects", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { orchestrator: true });
+
+  const id = await claudeSession(true);
+
+  expect(isObjectSessionId(id)).toBe(true);
+
+  const stub = await agentFor(env, id);
+
+  const origin = vi
+    .spyOn(Agent.prototype, "issuesOrigin")
+    .mockRejectedValueOnce(new Error("Owner origin RPC unavailable in this fixture"));
+
+  try {
+    await runInDurableObject(stub, async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing conversation");
+
+      const projected = await agent["projectTaskState"](
+        local,
+        "test-task",
+        BACKGROUND_CONTEXT,
+        true,
+      );
+
+      expect(projected).toContain('"unavailable":["issues"]');
+      expect(projected).not.toContain('"issues":');
+    });
+
+    expect(origin).toHaveBeenCalledOnce();
+  } finally {
+    origin.mockRestore();
+  }
 });
 
 it("keeps pre-upgrade model history when no owner policy is configured", async () => {
@@ -2586,3 +2805,324 @@ it("resolves a chief reset without provisioning one or changing an orchestrator"
   expect((await instructionStatus(chief.session)).epoch).toBe(1);
   expect((await instructionStatus(leader)).epoch).toBe(0);
 });
+
+it.each([false, true])(
+  "starts new tasks without prior provider context and records late deliveries (own object=%s)",
+  async (remote) => {
+    if (remote)
+      await env.AGENT.getByName("owner").setSessionObjects(false, undefined, {
+        orchestrator: true,
+      });
+    const id = await claudeSession(true);
+    expect(isObjectSessionId(id)).toBe(remote);
+    let stub = await agentFor(env, id);
+    const stalePrompt = "SENTINEL_PREVIOUS_TASK_USER";
+    const staleAnswer = "SENTINEL_PREVIOUS_TASK_ASSISTANT";
+    const scheduleBody = "SENTINEL_SCHEDULE_BODY";
+    const first = Promise.withResolvers<void>();
+
+    const requests = capturePolicyPayloads(async (round) => {
+      if (round === 1) await first.promise;
+
+      return claude(
+        [{ type: "text", text: round === 1 ? staleAnswer : `Task answer ${round}` }],
+        "end_turn",
+      );
+    });
+
+    const post = (
+      content: string,
+      requestId: string,
+      taskMode: "new" | "continue",
+      name?: string,
+    ) =>
+      SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          content,
+          requestId,
+          taskMode,
+          ...(name && { files: [{ name, data: btoa(name) }] }),
+        }),
+      });
+
+    const local = await runInDurableObject(stub, (agent) => agent["conversationOf"](id));
+
+    if (local === undefined) throw new Error("Missing conversation");
+
+    const sandbox = await runInDurableObject(stub, (agent) => agent["workspaceNameOf"](local));
+
+    const staged = () =>
+      runInDurableObject(env.SANDBOX.getByName(sandbox), (_, state) =>
+        state.storage.get("attachments:staged"),
+      );
+
+    const snapshots = await runInDurableObject(stub, (agent) =>
+      vi.spyOn(agent["harness"], "snapshot"),
+    );
+
+    const requestId = crypto.randomUUID();
+    await prompt(id, stalePrompt);
+    await expect.poll(() => requests.length).toBe(1);
+    expect(JSON.stringify(requests[0])).not.toContain("<task-state>");
+    expect(
+      snapshots.mock.calls.filter(
+        ([doc, id]) =>
+          Object.is(id, local) &&
+          [Children, CiWaits, ScheduledPrompts, RecentTaskDeliveries].some((token) =>
+            Object.is(doc, token),
+          ),
+      ),
+    ).toHaveLength(0);
+    snapshots.mockRestore();
+
+    try {
+      const refused = await post("New task input", requestId, "new", "rejected.txt");
+      expect(refused.status).toBe(409);
+      expect(await refused.text()).toContain("Finish or stop the current run");
+      expect(await staged()).toBeUndefined();
+    } finally {
+      first.resolve();
+    }
+
+    await finished(id, staleAnswer);
+    const now = Date.now.bind(Date);
+    const at = now() + 120_000;
+
+    const scheduled = await SELF.fetch(`https://worker/api/sessions/${id}/scheduled`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: scheduleBody,
+        requestId: crypto.randomUUID(),
+        at: new Date(at).toISOString(),
+      }),
+    });
+
+    expect(scheduled.status).toBe(201);
+    const registration = await scheduled.json<{ id: string }>();
+    const accepted = await post("New task input", requestId, "new", "accepted.txt");
+    expect(accepted.status).toBe(202);
+    const ack = await accepted.json<{ submissionId: number }>();
+    await finished(id, "Task answer 2");
+    const before = await stub.instructionContext(id, 1, false);
+    expect(before).toMatchObject({ epoch: 1 });
+    const files = await staged();
+    expect(JSON.stringify(files)).toContain("accepted.txt");
+    const detach = vi.fn(async () => {});
+
+    await runInDurableObject(stub, (agent) => {
+      agent["runningShells"].set(String(local), new Map([["foreground", detach]]));
+    });
+
+    const retry = await post("New task input", requestId, "new", "duplicate.txt");
+    expect(retry.status).toBe(202);
+    expect(await retry.json()).toMatchObject({ submissionId: ack.submissionId });
+    expect(await stub.instructionContext(id, 1, false)).toEqual(before);
+    expect(await staged()).toEqual(files);
+    expect(detach).not.toHaveBeenCalled();
+
+    const block = (payload: ProviderPayload | undefined, nearLimit = false) => {
+      const text = JSON.stringify(payload);
+      const start = text.indexOf("<task-state>\\n");
+      const end = text.indexOf("\\n</task-state>", start);
+      const guidance = text.indexOf("</repository-guidance>");
+      expect(guidance).toBeGreaterThanOrEqual(0);
+      expect(text).toContain("Repository skills are files, not the tool list.");
+      expect(start).toBeGreaterThan(guidance);
+      expect(end).toBeGreaterThan(start);
+
+      const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.String))(
+        `"${text.slice(start + "<task-state>\\n".length, end)}"`,
+      );
+
+      const bytes = new TextEncoder().encode(decoded).byteLength;
+      expect(bytes).toBeLessThanOrEqual(4096);
+
+      if (nearLimit) expect(bytes).toBeGreaterThan(3650);
+
+      return Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(decoded);
+    };
+
+    const second = JSON.stringify(requests[1]);
+
+    for (const sentinel of [stalePrompt, staleAnswer, scheduleBody])
+      expect(second).not.toContain(sentinel);
+    expect(second).toContain("New task input");
+    expect(block(requests[1])).toMatchObject({
+      task: requestId,
+      schedules: [{ id: registration.id, task: "initial" }],
+      late: [],
+    });
+
+    const records = (kind: string) =>
+      runInDurableObject(stub, async (agent) => {
+        const local = await agent["conversationOf"](id);
+
+        if (local === undefined) throw new Error("Missing conversation");
+
+        const storage = agent["piStorage"];
+
+        const page = await storage.scanDocuments(
+          { kind, scope: { kind: "conversation", conversationId: local }, at: "current" },
+          10,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+
+        return Promise.all(
+          page.items.map((row) => storage.document(row.id, "current", BACKGROUND_CONTEXT)),
+        );
+      });
+
+    const assigned = await records(TaskLedger.definition.kind);
+    expect(assigned).toHaveLength(1);
+    expect(assigned[0]?.value).toMatchObject({
+      record: { kind: "schedule", status: "assigned", task: "initial", sourceId: registration.id },
+    });
+    expect(new TextEncoder().encode(JSON.stringify(assigned[0]?.value)).byteLength).toBe(
+      100 + registration.id.length,
+    );
+    expect(await records(RecentTaskDeliveries.definition.kind)).toEqual([]);
+
+    vi.spyOn(Date, "now").mockImplementation(() => Math.max(now(), at + 1));
+    await abortAllDurableObjects();
+    stub = await agentFor(env, id);
+    await runInDurableObject(stub, async (agent) => {
+      const history = vi.spyOn(agent["piStorage"], "scanEntries");
+
+      try {
+        await agent.alarm();
+        expect(history).not.toHaveBeenCalled();
+      } finally {
+        history.mockRestore();
+      }
+    });
+    await expect.poll(() => stub.scheduledPrompts(id)).toMatchObject({ scheduled: [] });
+    expect(requests).toHaveLength(2);
+    const delivered = await records(TaskLedger.definition.kind);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[0]).toEqual(assigned[0]);
+    const [recent] = await records(RecentTaskDeliveries.definition.kind);
+    expect(recent?.record.createdAt).toBe(delivered[1]?.record.createdAt);
+
+    expect((await post("Continue input", crypto.randomUUID(), "continue")).status).toBe(202);
+    await finished(id, "Task answer 3");
+    expect(await records(TaskLedger.definition.kind)).toEqual(delivered);
+    expect(await records(RecentTaskDeliveries.definition.kind)).toEqual([recent]);
+    await runInDurableObject(stub, async (agent) => {
+      const storage = agent["piStorage"];
+      const commits = vi.spyOn(storage, "commit");
+      const history = vi.spyOn(storage, "scanEntries");
+      const reads = vi.spyOn(agent["harness"], "snapshot");
+
+      try {
+        const projected = await agent["projectTaskState"](
+          local,
+          requestId,
+          BACKGROUND_CONTEXT,
+          false,
+        );
+
+        expect(projected).toContain(registration.id);
+        expect(commits).not.toHaveBeenCalled();
+        expect(history).not.toHaveBeenCalled();
+        expect(
+          reads.mock.calls.filter(
+            ([doc, id]) => Object.is(id, local) && Object.is(doc, RecentTaskDeliveries),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        commits.mockRestore();
+        history.mockRestore();
+        reads.mockRestore();
+      }
+    });
+
+    const third = JSON.stringify(requests[2]);
+    expect(third).toContain("New task input");
+
+    for (const sentinel of [stalePrompt, staleAnswer, scheduleBody])
+      expect(third).not.toContain(sentinel);
+    const state = block(requests[2]);
+    expect(state).toMatchObject({
+      task: requestId,
+      late: [
+        {
+          kind: "schedule",
+          task: "initial",
+          status: "late",
+          sourceId: registration.id,
+          outcome: "finished",
+        },
+      ],
+    });
+
+    const late = Schema.decodeUnknownSync(
+      Schema.Struct({ late: Schema.Array(Schema.Struct({ id: Schema.String })) }),
+    )(state).late[0];
+
+    if (!late) throw new Error("Missing late delivery");
+    await runInDurableObject(stub, async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing conversation");
+
+      const record = await agent["harness"].snapshot(
+        TaskLedger,
+        local,
+        late.id,
+        BACKGROUND_CONTEXT,
+      );
+
+      expect(record?.record).toEqual({
+        task: "initial",
+        kind: "schedule",
+        status: "late",
+        sourceId: registration.id,
+        outcome: "finished",
+        at: expect.any(Number),
+      });
+      expect(new TextEncoder().encode(JSON.stringify(record)).byteLength).toBe(
+        117 + registration.id.length,
+      );
+    });
+
+    await runInDurableObject(stub, (agent) =>
+      agent["harness"].commit(async (tx) => {
+        const state = await tx.doc(RecentTaskDeliveries, local);
+        const original = state.late[0];
+
+        if (original === undefined) throw new Error("Missing late delivery");
+
+        for (let index = 0; index < 11; index++)
+          state.late.push({
+            ...original,
+            id: `utf8-${index}`,
+            sourceId: `${index}-${"🙂".repeat(100)}`,
+          });
+      }, BACKGROUND_CONTEXT),
+    );
+    expect(
+      (await post("Continue with bounded state", crypto.randomUUID(), "continue")).status,
+    ).toBe(202);
+    await finished(id, "Task answer 4");
+
+    const bounded = Schema.decodeUnknownSync(
+      Schema.Struct({
+        late: Schema.Array(Schema.Struct({ sourceId: Schema.String })),
+      }),
+    )(block(requests[3], true));
+
+    expect(bounded.late.length).toBeGreaterThan(1);
+    expect(bounded.late.length).toBeLessThan(12);
+    expect(bounded.late[0]?.sourceId).toBe(registration.id);
+    expect(bounded.late[1]?.sourceId).toBe(`0-${"🙂".repeat(100)}`);
+
+    const history = JSON.stringify((await readSession(id)).entries);
+    expect(history).toContain(stalePrompt);
+    expect(history).toContain(staleAnswer);
+    expect(history).not.toContain(scheduleBody);
+  },
+);

@@ -1086,6 +1086,9 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
     .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
     .toBe(1);
 
+  await expect
+    .poll(() => stub.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
   await sweep(Date.now() + 600_000);
   await sweep(Date.now() + 800_000);
 

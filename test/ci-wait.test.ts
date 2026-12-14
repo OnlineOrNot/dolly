@@ -518,11 +518,11 @@ async function root() {
   return id;
 }
 
-async function prompt(id: string, content: string) {
+async function prompt(id: string, content: string, taskMode?: "new") {
   const response = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    body: JSON.stringify({ content, requestId: crypto.randomUUID(), taskMode }),
   });
 
   expect(response.status).toBe(202);
@@ -1695,6 +1695,50 @@ it("watches a workflow run named by workflow and ref before it exists", async ()
   expect(wakes[0]).toContain("failed · Release failure");
   expect(wakes[0]).toContain("publish [failed step: npm publish]");
   expect(wakes[0]).toContain("Check the release published");
+});
+
+it("reports the same workflow result to a new task after the prior delivery came late", async () => {
+  github.run = { id: 99, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes, outputs } = waiter({ kind: "workflow_run", repository, run_id: 99 });
+  const register = model;
+
+  model = (request) =>
+    request.lastUser.includes("New workflow task") ? answer("New task started") : register(request);
+
+  const id = await root();
+  await prompt(id, "Watch the workflow");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  await prompt(id, "New workflow task", "new");
+  await expect.poll(() => transcript(id)).toContain("New task started");
+  github.run = {
+    id: 99,
+    status: "completed",
+    conclusion: "success",
+    jobs: [done("build", "success")],
+  };
+  await at(20_000);
+  await expect.poll(() => wait(id)).toBeNull();
+  expect(wakes).toHaveLength(0);
+  expect(await userEntries(id)).toBe(2);
+
+  await prompt(id, "Watch the same workflow again");
+  await expect.poll(() => outputs.length).toBe(2);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const local = await agent["conversationOf"](id);
+
+    if (local === undefined) throw new Error("Missing conversation");
+
+    await agent["harness"].commit(async (tx) => {
+      const slack = await tx.doc(SlackThreads);
+      slack.threads["C1:1.0"] = { id: local, events: {} };
+    }, BACKGROUND_CONTEXT);
+    expect(await agent["mayReadSessions"](local)).toBe(false);
+  });
+  await at(45_000);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("success");
+  expect(wakes[0]).toContain("[CI wait ");
 });
 
 it("wakes when the PR merges, and at the timeout when checks never settle", async () => {

@@ -1,3 +1,4 @@
+import { deliverTaskInput, INITIAL_TASK, taskAssignment } from "./task-state";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
@@ -245,6 +246,7 @@ export type CiWaitView = {
 type CurrentWait = CiCurrentWait | SessionCurrentWait;
 
 type SessionCurrentWait = {
+  task?: string;
   taskId: TaskId<WaitResult>;
   target: SessionTarget;
   prompt: string;
@@ -258,6 +260,7 @@ type SessionCurrentWait = {
 const isCiWait = (wait: CurrentWait): wait is CiCurrentWait => wait.target.kind !== "session_turn";
 
 type CiCurrentWait = {
+  task?: string;
   taskId: TaskId<WaitResult>;
   target: CiTarget;
   prompt: string;
@@ -275,6 +278,7 @@ type NudgePoll = {
 };
 
 type ReportedChecks = {
+  task?: string;
   key: string;
   signature?: string;
   at: number;
@@ -282,13 +286,13 @@ type ReportedChecks = {
   emptyHeads?: string[];
 };
 
-const CiWaits = defineDoc<{
+export const CiWaits = defineDoc<{
   current?: CurrentWait;
   reported?: ReportedChecks;
 
-  reviewsSeen?: { key: string; items: string[]; rounds: number; at: number };
+  reviewsSeen?: { task?: string; key: string; items: string[]; rounds: number; at: number };
 
-  conflictsSeen?: { key: string; heads: string[]; at: number };
+  conflictsSeen?: { task?: string; key: string; heads: string[]; at: number };
 }>({
   kind: "app.ci-waits",
   version: 1,
@@ -1082,19 +1086,23 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
         nudgePolls.delete(id);
         const before = await runtime.snapshot(CiWaits, runtime.conversationId, context);
         const key = targetKey(task.input.target);
+        const assigned = before?.current?.task ?? INITIAL_TASK;
 
         const reported =
-          before?.reported?.key === key && runtime.now() - before.reported.at <= REPORT_TTL_MS
+          before?.reported?.key === key &&
+          (before.reported.task ?? INITIAL_TASK) === assigned &&
+          runtime.now() - before.reported.at <= REPORT_TTL_MS
             ? before.reported
             : undefined;
 
         const seen =
-          before?.reviewsSeen?.key === key
+          before?.reviewsSeen?.key === key && (before.reviewsSeen.task ?? INITIAL_TASK) === assigned
             ? before.reviewsSeen
             : { key, items: [], rounds: 0, at: runtime.now() };
 
         const conflicts =
           before?.conflictsSeen?.key === key &&
+          (before.conflictsSeen.task ?? INITIAL_TASK) === assigned &&
           runtime.now() - before.conflictsSeen.at <= REPORT_TTL_MS
             ? before.conflictsSeen.heads
             : [];
@@ -1137,45 +1145,12 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
           delete waits.current;
           delete index.waits[String(task.id)];
 
-          if (decision.signature !== undefined || decision.emptyHead !== undefined) {
-            waits.reported = {
-              ...reported,
-              key,
-              at: runtime.now(),
-              ...(decision.signature !== undefined && { signature: decision.signature }),
-              ...(decision.emptyHead !== undefined && {
-                emptyHeads: [
-                  ...new Set([...(reported?.emptyHeads ?? []), decision.emptyHead]),
-                ].slice(-MAX_SEEN_HEADS),
-              }),
-            };
-          }
-
-          if (decision.reviewItems?.length) {
-            const prior = waits.reviewsSeen?.key === key ? waits.reviewsSeen : undefined;
-
-            waits.reviewsSeen = {
-              key,
-              items: [...new Set([...(prior?.items ?? []), ...decision.reviewItems])].slice(
-                -MAX_SEEN_REVIEW_ITEMS,
-              ),
-              rounds: (prior?.rounds ?? 0) + 1,
-              at: runtime.now(),
-            };
-          }
-
-          if (decision.conflictHead !== undefined) {
-            const prior = waits.conflictsSeen?.key === key ? waits.conflictsSeen.heads : [];
-
-            waits.conflictsSeen = {
-              key,
-              heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_HEADS),
-              at: runtime.now(),
-            };
-          }
-
-          await conversation.submit(tx, {
-            type: "input",
+          const delivered = await deliverTaskInput(tx, conversation, {
+            kind: "ci",
+            sourceId: String(task.id),
+            outcome: decision.outcome,
+            task: current.task ?? INITIAL_TASK,
+            at: runtime.now(),
             content: ciWaitMessage(String(task.id), {
               outcome: decision.outcome,
               headline: decision.headline,
@@ -1185,6 +1160,48 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
             requestId: `ci-wait:${task.id}`,
             whenBusy: "followUp",
           });
+
+          if (!delivered.duplicate && delivered.status === "delivered") {
+            if (decision.signature !== undefined || decision.emptyHead !== undefined) {
+              waits.reported = {
+                ...reported,
+                key,
+                task: assigned,
+                at: runtime.now(),
+                ...(decision.signature !== undefined && { signature: decision.signature }),
+                ...(decision.emptyHead !== undefined && {
+                  emptyHeads: [
+                    ...new Set([...(reported?.emptyHeads ?? []), decision.emptyHead]),
+                  ].slice(-MAX_SEEN_HEADS),
+                }),
+              };
+            }
+
+            if (decision.reviewItems?.length) {
+              const prior = seen;
+
+              waits.reviewsSeen = {
+                key,
+                task: assigned,
+                items: [...new Set([...(prior?.items ?? []), ...decision.reviewItems])].slice(
+                  -MAX_SEEN_REVIEW_ITEMS,
+                ),
+                rounds: (prior?.rounds ?? 0) + 1,
+                at: runtime.now(),
+              };
+            }
+
+            if (decision.conflictHead !== undefined) {
+              const prior = conflicts;
+
+              waits.conflictsSeen = {
+                key,
+                task: assigned,
+                heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_HEADS),
+                at: runtime.now(),
+              };
+            }
+          }
 
           return {
             status: "terminal",
@@ -1791,15 +1808,21 @@ async function deliver(
   await runtime.commit(async (tx) => {
     const waits = await tx.doc(CiWaits, runtime.conversationId);
 
-    if (String(waits.current?.taskId) !== String(taskId))
+    const current = waits.current;
+
+    if (current === undefined || String(current.taskId) !== String(taskId))
       return { status: "terminal", outcome: { status: "aborted" } };
 
     delete waits.current;
 
     if (input.target.remote?.length) delete (await tx.doc(CiWaitIndex)).waits[String(taskId)];
 
-    await conversation.submit(tx, {
-      type: "input",
+    await deliverTaskInput(tx, conversation, {
+      kind: "session",
+      sourceId: String(taskId),
+      outcome: wake.outcome,
+      task: current.task ?? INITIAL_TASK,
+      at: runtime.now(),
       content: sessionWaitMessage(String(taskId), { ...wake, prompt: input.prompt }),
       requestId: `session-wait:${taskId}`,
       whenBusy: "steer",
@@ -2083,6 +2106,7 @@ export class CiWaiter {
 
       waits.current = {
         taskId: next,
+        task: current.task ?? INITIAL_TASK,
         target,
         prompt: input.prompt,
         createdAt: input.createdAt,
@@ -2426,6 +2450,7 @@ export class CiWaiter {
 
         waits.current = {
           taskId,
+          task: await taskAssignment(tx, conversationId, "session", String(taskId), now),
           target: sessionTarget,
           prompt: input_.prompt,
           createdAt: input_.createdAt,
@@ -2578,6 +2603,7 @@ export class CiWaiter {
 
       waits.current = {
         taskId,
+        task: await taskAssignment(tx, conversationId, "ci", String(taskId), now),
         ...input_,
         nextPollAt: Math.min(input_.deadlineAt, now + FIRST_POLL_MS),
       };
