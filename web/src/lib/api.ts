@@ -91,6 +91,7 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
 export const Session = Schema.Struct({
   id: Schema.String,
   workspaceId: Schema.optional(Schema.String),
+  scopeDescription: Schema.optional(Schema.String),
   model: Schema.String,
   thinkingLevel: Schema.optional(Schema.String),
   speed: Schema.optional(Schema.Literals(SPEEDS)),
@@ -108,6 +109,7 @@ export {
   SavedSession,
   SessionRenameResult,
   SessionUpdateResult,
+  SCOPE_DESCRIPTION_MAX,
 } from "../../../src/session-contracts";
 
 import { SavedSession } from "../../../src/session-contracts";
@@ -684,6 +686,7 @@ export type ApiBody = {
   seen?: number;
 
   title?: string;
+  scopeDescription?: string;
   content?: string;
 
   status?: string;
@@ -1225,6 +1228,7 @@ const sessionFields = [
   "chief",
   "orchestrator",
   "area",
+  "scopeDescription",
   "updatedAt",
   "promptedAt",
   "archived",
@@ -1357,6 +1361,7 @@ function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefine
       !optionalBoolean(source.chief) ||
       !optionalBoolean(source.orchestrator) ||
       !optionalString(source.area) ||
+      !optionalString(source.scopeDescription) ||
       !optionalNumber(source.promptedAt) ||
       !optionalBoolean(source.archived) ||
       !optionalNumber(source.pinnedAt) ||
