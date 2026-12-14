@@ -15,6 +15,7 @@ import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
+import { Children } from "../src/coordination";
 import { AgentDoc } from "@earendil-works/pi-durable";
 import { pullOwnerKey } from "../src/github";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
@@ -701,6 +702,91 @@ it("gives the chief of staff's new workers its worker model and effort, as for a
   });
   expect(await spawn()).toMatchObject({ model: "gpt-5.5", thinkingLevel: "low" });
 });
+
+it.each(["local", "remote worker", "remote chief"] as const)(
+  "shares global AGENTS and direct chief CREW with an explicit owner spawn (%s)",
+  async (hosting) => {
+    const bodies = mockModel();
+
+    if (hosting === "remote chief") await switchChiefOn();
+    const chief = await ensureChief();
+
+    if (chief === undefined) throw new Error("Missing chief");
+
+    if (hosting === "remote chief") await pushFacts(sessionObjectNameOf(asPublicId(chief.session)));
+
+    if (hosting === "remote worker") await owner().setSessionObjects(true);
+
+    const global = "SENTINEL_EXPLICIT_CHIEF_GLOBAL";
+    const crew = "SENTINEL_EXPLICIT_CHIEF_CREW";
+
+    for (const [path, text] of [
+      ["global/AGENTS", global],
+      ["chief/CREW", crew],
+    ]) {
+      const save = await SELF.fetch(`https://worker/api/instructions/${path}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ base: null, text, reason: "Owner delegation fixture" }),
+      });
+
+      expect(save.status).toBe(200);
+    }
+
+    const provenance = vi.spyOn(Agent.prototype, "instructionProvenance");
+    const children = `https://worker/api/sessions/${chief.session}/children`;
+
+    const spawn = await SELF.fetch(children, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: "Explicit owner delegation",
+        requestId: crypto.randomUUID(),
+      }),
+    });
+
+    expect(spawn.status).toBe(202);
+    const { id } = await spawn.json<{ id: string }>();
+    await expect
+      .poll(async () => {
+        const status = await SELF.fetch(`${children}/${id}`, { headers });
+
+        return (await status.json<{ state: string }>()).state;
+      })
+      .toBe("done");
+    expect(bodies).toHaveLength(1);
+
+    for (const sentinel of [global, crew]) expect(bodies[0]?.includes(sentinel)).toBe(true);
+    expect(provenance).not.toHaveBeenCalled();
+
+    if (hosting === "local") {
+      const parent = chief.conversation;
+
+      if (parent === undefined) throw new Error("Missing local chief conversation");
+      await runInDurableObject(owner(), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const children = await tx.doc(Children, parent);
+
+          const key = Object.keys(children.children).find(
+            (key) => String(children.children[key]?.id) === id,
+          );
+
+          if (key === undefined) throw new Error("Missing child before pruning");
+          delete children.children[key];
+        }, BACKGROUND_CONTEXT),
+      );
+      await abortAllDurableObjects();
+    }
+
+    await send(id, "Owner follow-up");
+    await expect.poll(() => bodies.some((body) => body.includes("Owner follow-up"))).toBe(true);
+    const followUp = bodies.find((body) => body.includes("Owner follow-up"));
+
+    for (const sentinel of [global, crew]) expect(followUp?.includes(sentinel)).toBe(true);
+
+    if (hosting !== "local") expect(provenance).toHaveBeenCalledExactlyOnceWith(id);
+  },
+);
 
 const SpawnTaskDeclaration = Schema.Struct({
   name: Schema.Literal("spawn_task"),

@@ -236,6 +236,7 @@ const DELIVERY = "app.child-delivery";
 
 export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
   spawned?: boolean;
+  ownerChiefSpawn?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
@@ -532,6 +533,7 @@ export type SpawnInput = {
 
 export type OwnerSpawn = {
   model?: string;
+  explicit?: true;
 };
 
 export type SpawnResult =
@@ -573,6 +575,7 @@ type RemoteSpawn = {
   digest: string;
   now: number;
   ownerModel: string | undefined;
+  ownerSpawn?: true;
   parentWorkspace: WorkspaceState | undefined;
 
   childTitle: string;
@@ -1203,9 +1206,13 @@ export class Coordination {
         digest,
         now,
         ownerModel: owner.model,
+        ownerSpawn: owner.explicit,
         parentWorkspace,
         childTitle,
       });
+
+    const localStart: ChildStart =
+      keepsAskOwner && owner.explicit ? { ...start, ownerChiefSpawn: true } : start;
 
     let deferred: { key: string; oldest: string[] } | undefined;
 
@@ -1276,7 +1283,7 @@ export class Coordination {
           this.delivery,
           {
             childId: child.id,
-            ...(Object.keys(start).length > 0 && { start }),
+            ...(Object.keys(localStart).length > 0 && { start: localStart }),
             content: buildChildSessionPrompt({
               prompt: input.prompt,
               parentSessionId: String(parent),
@@ -1321,7 +1328,9 @@ export class Coordination {
     if (child !== undefined && this.deps.spawned) {
       const record = this.deps.spawned;
 
-      yield* Effect.promise(() => record(child, created.createdAt, start).catch(() => undefined));
+      yield* Effect.promise(() =>
+        record(child, created.createdAt, localStart).catch(() => undefined),
+      );
     }
 
     if (child !== undefined) this.deps.titled?.(child, input.prompt);
@@ -1352,6 +1361,7 @@ export class Coordination {
       digest,
       now,
       ownerModel,
+      ownerSpawn,
       parentWorkspace,
       childTitle,
     } = params;
@@ -1431,24 +1441,27 @@ export class Coordination {
     };
 
     const created = yield* attempt("child.remote_create", () =>
-      remote.create({
-        spawnKey: input.requestId,
-        parentPublicId: parentAddress,
-        model,
-        ...(thinkingLevel !== undefined && { thinkingLevel }),
-        prompt: buildChildSessionPrompt({
-          prompt: input.prompt,
+      remote.create(
+        {
+          spawnKey: input.requestId,
+          parentPublicId: parentAddress,
+          model,
+          ...(thinkingLevel !== undefined && { thinkingLevel }),
+          prompt: buildChildSessionPrompt({
+            prompt: input.prompt,
 
-          parentSessionId: parentAddress,
-          checkout,
-        }),
+            parentSessionId: parentAddress,
+            checkout,
+          }),
 
-        contentDigest: digest,
-        requestId: input.requestId,
-        workspace: config,
-        mode,
-        depth: planned.depth,
-      }),
+          contentDigest: digest,
+          requestId: input.requestId,
+          workspace: config,
+          mode,
+          depth: planned.depth,
+        },
+        ownerSpawn,
+      ),
     );
 
     if ("error" in created) return { ok: false, error: created.error } satisfies SpawnResult;
