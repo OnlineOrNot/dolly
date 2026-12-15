@@ -16,7 +16,11 @@ import { headers, signIn } from "./session";
 import { waitForTurnToSettle } from "./wait-for-turn";
 import type { SavedSession } from "../src/session-contracts";
 import { AutomationRunDoc } from "../src/automations";
-import { CiWaiter } from "../src/ci-wait";
+import { Agent } from "../src/agent";
+import { CiWaits, CiWaiter } from "../src/ci-wait";
+import { CI_AUTH_NAME, CI_SUBSCRIPTIONS_KEY, ciRepositoryName } from "../src/github-ci";
+import { watchTransactionCost } from "./durable-transaction-cost";
+import { GitHubInbox } from "../src/github-inbox-object";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { pullOwnerKey } from "../src/github";
@@ -562,7 +566,11 @@ type WebhookPayload = {
   };
 };
 
-async function webhook(event: string, payload: WebhookPayload) {
+async function webhook(
+  event: string,
+  payload: WebhookPayload,
+  options?: { legacy?: boolean; adapter?: GitHubIngress; delivery?: string },
+) {
   const body = JSON.stringify({
     installation: { id: 7 },
     repository: { full_name: repository },
@@ -581,22 +589,36 @@ async function webhook(event: string, payload: WebhookPayload) {
     await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)),
   );
 
+  const signature = `sha256=${Array.from(signed, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+
+  if (options?.legacy)
+    return (
+      await env.AGENT.getByName("owner").githubWebhook(
+        new Uint8Array(new TextEncoder().encode(body)).buffer,
+        signature,
+        event,
+      )
+    ).status;
+
   const response = await ingress.request(
     "https://ingress/hooks/github",
     {
       method: "POST",
       headers: {
         "X-GitHub-Event": event,
-        "X-Hub-Signature-256": `sha256=${Array.from(signed, (byte) => byte.toString(16).padStart(2, "0")).join("")}`,
-        "X-GitHub-Delivery": crypto.randomUUID(),
+        "X-Hub-Signature-256": signature,
+        "X-GitHub-Delivery": options?.delivery ?? crypto.randomUUID(),
       },
       body,
     },
-    { INGRESS: entry },
+    { INGRESS: options?.adapter ?? entry },
   );
 
   return response.status;
 }
+
+const legacyWebhook = (event: string, payload: WebhookPayload) =>
+  webhook(event, payload, { legacy: true });
 
 const wait = async (id: string) =>
   (
@@ -1836,18 +1858,18 @@ it("a matching webhook pulls the next poll forward and a duplicate does not wake
   const pulls = github.pulls;
 
   expect(
-    await webhook("check_suite", {
+    await legacyWebhook("check_suite", {
       action: "completed",
       check_suite: { head_sha: "d".repeat(40), pull_requests: [{ number: 9 }] },
     }),
   ).toBe(202);
   expect(
-    await webhook("check_run", {
+    await legacyWebhook("check_run", {
       action: "completed",
       check_run: { head_sha: "a".repeat(40), conclusion: "success", pull_requests: [] },
     }),
   ).toBe(204);
-  expect(await webhook("status", { sha: "a".repeat(40), state: "pending" })).toBe(204);
+  expect(await legacyWebhook("status", { sha: "a".repeat(40), state: "pending" })).toBe(204);
   expect(github.pulls).toBe(pulls);
   expect((await wait(id))?.id).toBe(before?.id);
 
@@ -1858,12 +1880,12 @@ it("a matching webhook pulls the next poll forward and a duplicate does not wake
     check_run: { head_sha: "a".repeat(40), conclusion: "failure", pull_requests: [] },
   };
 
-  expect(await webhook("check_run", failure)).toBe(202);
+  expect(await legacyWebhook("check_run", failure)).toBe(202);
   await expect.poll(() => github.pulls, { timeout: 4000 }).toBe(pulls + 1);
   const nudged = await wait(id);
   expect(nudged?.id).not.toBe(before?.id);
   expect(Date.parse(nudged?.next_poll ?? "")).toBe(started.at + 20_000 + 30_000);
-  expect(await webhook("check_run", failure)).toBe(202);
+  expect(await legacyWebhook("check_run", failure)).toBe(202);
 
   await at(50_000);
   await at(80_000);
@@ -1871,7 +1893,7 @@ it("a matching webhook pulls the next poll forward and a duplicate does not wake
   expect(wakes[0]).toContain("failed · PR #8: 1 of 1 checks failed");
   expect(await wait(id)).toBeNull();
   expect(
-    await webhook("check_suite", {
+    await legacyWebhook("check_suite", {
       action: "completed",
       check_suite: { head_sha: "a".repeat(40), pull_requests: [{ number: 8 }] },
     }),
@@ -2040,7 +2062,7 @@ it.each([
 
     const send = (matching: boolean) =>
       event === "workflow_job"
-        ? webhook(event, {
+        ? legacyWebhook(event, {
             action: "completed",
             workflow_job: {
               run_id: matching && via === "run ID" ? 77 : 42,
@@ -2048,7 +2070,7 @@ it.each([
               conclusion: "failure",
             },
           })
-        : webhook(event, {
+        : legacyWebhook(event, {
             action: "completed",
             check_run: {
               head_sha: (matching && via === "SHA" ? "a" : "d").repeat(40),
@@ -2197,11 +2219,11 @@ it.each(["learned run ID", "legacy index entry"] as const)(
 
     await abortAllDurableObjects();
     github.run.jobs = [done("publish", "failure")];
-    expect(await webhook("workflow_job", failedJob)).toBe(202);
+    expect(await legacyWebhook("workflow_job", failedJob)).toBe(202);
     await expect.poll(() => wakes).toHaveLength(1);
     expect(wakes[0]).toContain("failed · Release: 1 job(s) failed");
     expect(await wait(id)).toBeNull();
-    expect(await webhook("workflow_job", failedJob)).toBe(202);
+    expect(await legacyWebhook("workflow_job", failedJob)).toBe(202);
     await at(65_000);
     expect(wakes).toHaveLength(1);
   },
@@ -2253,7 +2275,7 @@ it("does not nudge a replacement wait from a stale signed webhook snapshot", asy
     }
   });
 
-  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  expect(await legacyWebhook("workflow_job", failedJob)).toBe(202);
   expect(replacement).toBeDefined();
   expect(replacement).not.toBe(before?.id);
   expect(count).toBe(0);
@@ -2405,6 +2427,7 @@ it("marks a session whose own pull request is ready to merge, until the owner op
 
   for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Ready to merge");
+  vi.spyOn(Date, "now").mockImplementation(() => started.at + 190_000);
 
   expect(
     await webhook("check_suite", {
@@ -2555,6 +2578,7 @@ it("a pull request isn't ready until the automatic review of its head has posted
   expect((await listed())?.attention).toBeUndefined();
 
   github.reviews = [automaticReview(81, github.pull.sha, "Safe.")];
+  vi.spyOn(Date, "now").mockImplementation(() => started.at + 61_000);
   await webhook("check_suite", {
     action: "completed",
     check_suite: { head_sha: github.pull.sha, pull_requests: [{ number: 8 }] },
@@ -2589,6 +2613,7 @@ it("a pull request in a repository the automatic review skips doesn't wait for i
       await (await SELF.fetch("https://worker/api/sessions", { headers })).json<SavedSession[]>()
     ).find((session) => session.id === id);
 
+  vi.spyOn(Date, "now").mockImplementation(() => started.at + 61_000);
   await webhook("check_suite", {
     action: "completed",
     check_suite: { head_sha: github.pull.sha, pull_requests: [{ number: 8 }] },
@@ -2621,39 +2646,400 @@ it("a pull request with no checks on its head is never ready", async () => {
   expect((await listed())?.attention).toBeUndefined();
 });
 
-it("a workflow_run webhook wakes a release wait at once, without an alarm", async () => {
-  const { wakes } = waiter({
-    kind: "workflow_run",
-    repository,
-    workflow: "release.yml",
-    ref: "v1.2.0",
-  });
+const completedWorkflow: WebhookPayload = {
+  action: "completed",
+  workflow_run: {
+    id: 77,
+    head_sha: "b".repeat(40),
+    head_branch: "v1.2.0",
+    path: ".github/workflows/release.yml",
+    pull_requests: [],
+  },
+};
 
-  const id = await root();
-  await prompt(id, "Tag and wait");
-  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
+const releaseWait = {
+  kind: "workflow_run",
+  repository,
+  workflow: "release.yml",
+  ref: "v1.2.0",
+} as const;
 
+const completeWorkflow = () => {
   github.run = {
     id: 77,
     status: "completed",
     conclusion: "success",
-    jobs: [{ name: "publish", status: "completed", conclusion: "success" }],
+    jobs: [done("publish", "success")],
+  };
+};
+
+const routing = () => env.GITHUB_INBOX.getByName(ciRepositoryName(repository));
+
+it.each(["overload", "reset"])(
+  "nudges only relevant hosted waits without an owner on %s",
+  async (failure) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: true });
+    expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
+    waiter({ ...releaseWait, ref: "another-ref" });
+    const other = await root();
+    await prompt(other, "Wait for another release");
+    await expect.poll(() => transcript(other)).toContain("Registered: ");
+    const before = await wait(other);
+    const { wakes } = waiter(releaseWait);
+    const id = await root();
+    await prompt(id, "Tag and wait");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+
+    const fail = vi.fn(async () => {
+      throw Object.assign(
+        new Error("Owner unavailable"),
+        failure === "overload" ? { overloaded: true } : { durableObjectReset: true },
+      );
+    });
+
+    const adapter = new GitHubIngress(createExecutionContext(), {
+      ...env,
+      AGENT: new Proxy(env.AGENT, {
+        get: (_, key) =>
+          key === "getByName"
+            ? (name: string) =>
+                name === "owner"
+                  ? { readGithubCiAuth: fail, githubWebhook: fail }
+                  : env.AGENT.getByName(name)
+            : undefined,
+      }),
+    });
+
+    completeWorkflow();
+    const delivery = crypto.randomUUID();
+    expect(await webhook("workflow_run", completedWorkflow, { adapter, delivery })).toBe(202);
+    expect(await webhook("workflow_run", completedWorkflow, { adapter, delivery })).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain("passed · Release success");
+    expect(await wait(id)).toBeNull();
+    expect(await wait(other)).toMatchObject({ id: before?.id });
+    expect(fail).not.toHaveBeenCalled();
+    expect(await webhook("pull_request", { action: "closed" }, { adapter })).toBe(500);
+    expect(fail).toHaveBeenCalledTimes(failure === "overload" ? 1 : 2);
+  },
+);
+
+it.each(["run ID", "SHA"] as const)(
+  "dispatches a no-PR workflow_job by %s with the expected owner and index costs",
+  async (match) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: true });
+    expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
+    github.checks = [pending("lint"), pending("test")];
+    github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+
+    const { wakes } = waiter(
+      match === "SHA"
+        ? { kind: "pr_checks", repository, number: 8 }
+        : {
+            kind: "workflow_run",
+            repository,
+            run_id: 77,
+          },
+    );
+
+    const id = await root();
+    await prompt(id, "Wait for CI");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    const object = sessionObjectNameOf(id);
+    await at(20_000, object);
+    const before = await wait(id);
+    expect(before?.last_seen).toBeDefined();
+
+    const config = vi
+      .spyOn(Agent.prototype, "ownerGitHub")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const reviews = vi.spyOn(Agent.prototype, "githubAutomaticReview");
+
+    if (match === "run ID") reviews.mockRejectedValue(new Error("Owner unavailable"));
+
+    const sync = vi
+      .spyOn(Agent.prototype, "readGithubCiAuth")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const intake = vi
+      .spyOn(Agent.prototype, "githubWebhook")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const authStorage = await runInDurableObject(
+      env.GITHUB_INBOX.getByName(CI_AUTH_NAME),
+      (_, state) => state.storage,
+    );
+
+    const repoIo = await runInDurableObject(routing(), (_, state) => ({
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      ...watchTransactionCost(state.storage),
+    }));
+
+    const authRead = vi.spyOn(authStorage, "get");
+    const authWrite = vi.spyOn(authStorage, "put");
+    const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+    const change = vi.spyOn(GitHubInbox.prototype, "setCiSubscription");
+    const activity = await watchNudgeCost();
+    const nudge = vi.spyOn(Agent.prototype, "nudgeCi");
+
+    if (match === "SHA") github.pull = { ...github.pull, state: "closed" };
+    github.run.jobs = [done("publish", "failure")];
+
+    const event = {
+      ...failedJob,
+      workflow_job: {
+        ...failedJob.workflow_job,
+        ...(match === "SHA" && { run_id: 42, head_sha: "a".repeat(40) }),
+      },
+    };
+
+    expect(await webhook("workflow_job", event)).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain(
+      match === "SHA" ? "closed · PR #8" : "failed · Release: 1 job(s) failed",
+    );
+    expect(nudge).toHaveBeenCalledTimes(1);
+    expect(
+      activity.map(({ lookups, commits, replacements }) => [lookups, commits, replacements]),
+    ).toEqual([[1, 1, 1]]);
+    expect(authRead).toHaveBeenCalledTimes(1);
+    expect(authWrite).not.toHaveBeenCalled();
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(repoIo.get.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(repoIo.put).not.toHaveBeenCalled();
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(change.mock.calls[0]?.[2]).toBe(false);
+    expect(repoIo.reads.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(repoIo.writes.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(reviews).toHaveBeenCalledTimes(match === "SHA" ? 1 : 0);
+
+    for (const call of [config, sync, intake]) expect(call).not.toHaveBeenCalled();
+    expect(await wait(id)).toBeNull();
+    expect(await webhook("workflow_job", event)).toBe(202);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it("does not settle a PR wait while the live automatic-review read fails", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { web: true });
+  expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
+  github.checks = [pending("lint")];
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  await at(20_000, object);
+
+  const review = vi
+    .spyOn(Agent.prototype, "githubAutomaticReview")
+    .mockRejectedValue(new Error("Owner unavailable"));
+
+  github.pull = { ...github.pull, state: "closed" };
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 21_000);
+
+  const event = {
+    ...failedJob,
+    workflow_job: { ...failedJob.workflow_job, head_sha: "a".repeat(40) },
   };
 
+  expect(await webhook("workflow_job", event)).toBe(202);
+  await expect.poll(() => review.mock.calls.length).toBeGreaterThan(0);
+  await expect
+    .poll(async () => Date.parse((await wait(id))?.next_poll ?? ""))
+    .toBeGreaterThan(started.at + 21_000);
+  expect(wakes).toHaveLength(0);
+  expect(await wait(id)).not.toBeNull();
+  review.mockRestore();
+  const scheduled = await wait(id);
+  await at(Date.parse(scheduled?.next_poll ?? "") - started.at + 1, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("closed · PR #8");
+});
+
+it("keeps a cold hosted wait polling if owner GitHub config is unavailable", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { web: true });
+  expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
+  github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes } = waiter({ kind: "workflow_run", repository, run_id: 77 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  await at(20_000, object);
+  const before = await wait(id);
+  await abortAllDurableObjects();
+
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 21_000);
+
+  const config = vi
+    .spyOn(Agent.prototype, "ownerGitHub")
+    .mockRejectedValue(new Error("Owner unavailable"));
+
+  github.run.jobs = [done("publish", "failure")];
+  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  await expect.poll(() => config.mock.calls.length).toBeGreaterThan(0);
+  await expect
+    .poll(async () => Date.parse((await wait(id))?.next_poll ?? ""))
+    .toBeGreaterThan(Date.parse(before?.next_poll ?? ""));
+  expect(await wait(id)).toMatchObject({ waiting_on: before?.waiting_on });
+  expect(wakes).toHaveLength(0);
+  config.mockRestore();
+  const scheduled = await wait(id);
+  await at(Date.parse(scheduled?.next_poll ?? "") - started.at + 1, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("failed · Release: 1 job(s) failed");
+  expect(await wait(id)).toBeNull();
+});
+
+it.each(["failed add", "old wait"])(
+  "reconciles a still-pending hosted subscription after %s",
+  async (kind) => {
+    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+    const repoStorage = await runInDurableObject(routing(), (_, state) => state.storage);
+
+    const add =
+      kind === "failed add"
+        ? vi.spyOn(repoStorage, "transaction").mockRejectedValue(new Error("Routing unavailable"))
+        : undefined;
+
+    const { wakes } = waiter(releaseWait);
+    const id = await root();
+    const object = sessionObjectNameOf(id);
+    await prompt(id, "Wait for CI");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    expect(add?.mock.calls.length ?? 1).toBe(1);
+    add?.mockRestore();
+
+    if (kind === "old wait") {
+      await runInDurableObject(routing(), (_, state) => state.storage.delete(CI_SUBSCRIPTIONS_KEY));
+      await runInDurableObject(env.AGENT.getByName(object), (agent) => {
+        const conversation = agent["adopted"]?.conversation;
+
+        if (conversation === undefined) throw new Error("Missing hosted conversation");
+
+        return agent["harness"].commit(async (tx) => {
+          const { current } = await tx.doc(CiWaits, conversation);
+
+          if (!current || !("subscriptionId" in current))
+            throw new Error("Missing hosted subscription");
+          delete current.subscriptionId;
+        }, BACKGROUND_CONTEXT);
+      });
+    }
+
+    expect(await routing().ciSubscribers(repository)).toEqual([]);
+    await at(20_000, object);
+    expect(await wait(id)).not.toBeNull();
+    expect(await routing().ciSubscribers(repository)).toEqual([object]);
+    completeWorkflow();
+    expect(await webhook("workflow_run", completedWorkflow)).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+  },
+);
+
+it("does not route a workflow_job to an expired hosted wait", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+  github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes } = waiter({ kind: "workflow_run", repository, run_id: 77, timeout_minutes: 1 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  expect(await routing().ciSubscribers(repository)).toEqual([object]);
+  const nudge = vi.spyOn(Agent.prototype, "nudgeCi");
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 61_000);
+  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  expect(nudge).not.toHaveBeenCalled();
+  expect(wakes).toHaveLength(0);
+  await at(61_000, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("timed out");
+});
+
+it.each(["legacy owner", "hosted without an index"])(
+  "settles through polling for a %s wait",
+  async (host) => {
+    if (host !== "legacy owner")
+      await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+    const { wakes } = waiter(releaseWait);
+    const id = await root();
+    await prompt(id, "Tag and wait");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    const before = await wait(id);
+    await runInDurableObject(routing(), (_, state) => state.storage.delete(CI_SUBSCRIPTIONS_KEY));
+    completeWorkflow();
+
+    expect(await webhook("workflow_run", completedWorkflow)).toBe(202);
+    expect(await wait(id)).toMatchObject({ id: before?.id });
+    expect(wakes).toHaveLength(0);
+    await at(20_000, host === "legacy owner" ? "owner" : sessionObjectNameOf(id));
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain("passed · Release success");
+  },
+);
+
+it("writes the CI index only on the hosted wait lifecycle, not on duplicate deliveries", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+  const writes = vi.fn();
+  await runInDurableObject(routing(), (_, state) => {
+    const transaction = state.storage.transaction.bind(state.storage);
+    vi.spyOn(state.storage, "transaction").mockImplementation((work) =>
+      transaction(async (tx) => {
+        const write = tx.put.bind(tx);
+
+        const spy = vi.spyOn(tx, "put").mockImplementation((...args) => {
+          writes(args[0]);
+
+          return write(...args);
+        });
+
+        try {
+          return await work(tx);
+        } finally {
+          spy.mockRestore();
+        }
+      }),
+    );
+  });
+  const { wakes } = waiter(releaseWait);
+  const id = await root();
+  await prompt(id, "Register");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  expect(writes.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+
+  await prompt(id, "Replace");
+  await expect.poll(async () => (await transcript(id)).split("Registered: ").length).toBe(3);
+  expect(writes.mock.calls).toEqual(Array.from({ length: 3 }, () => [CI_SUBSCRIPTIONS_KEY]));
+
   expect(
-    await webhook("workflow_run", {
-      action: "completed",
-      workflow_run: {
-        id: 77,
-        head_sha: "b".repeat(40),
-        head_branch: "v1.2.0",
-        path: ".github/workflows/release.yml",
-        pull_requests: [],
-      },
-    }),
-  ).toBe(202);
-  await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("passed · Release success");
+    (await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers }))
+      .status,
+  ).toBe(200);
+  await expect
+    .poll(() => writes.mock.calls)
+    .toEqual(Array.from({ length: 4 }, () => [CI_SUBSCRIPTIONS_KEY]));
+
+  await prompt(id, "Register again");
+  await expect.poll(async () => (await transcript(id)).split("Registered: ").length).toBe(4);
+  expect(writes.mock.calls).toHaveLength(5);
+  const delivery = crypto.randomUUID();
+  completeWorkflow();
+  expect(await webhook("workflow_run", completedWorkflow, { delivery })).toBe(202);
+  await expect.poll(() => wakes).toHaveLength(1);
+  await expect
+    .poll(() => writes.mock.calls)
+    .toEqual(Array.from({ length: 6 }, () => [CI_SUBSCRIPTIONS_KEY]));
+
+  expect(await webhook("workflow_run", completedWorkflow, { delivery })).toBe(202);
+  expect(writes.mock.calls).toHaveLength(6);
+  expect(wakes).toHaveLength(1);
 });
 
 it("shows the session's wait to the owner and lets them cancel it", async () => {

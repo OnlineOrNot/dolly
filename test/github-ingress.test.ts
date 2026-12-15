@@ -10,7 +10,19 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
-import { githubInboxName } from "../src/github-inbox-object";
+import {
+  type CiAuthRecord,
+  CI_AUTH_KEY,
+  CI_AUTH_NAME,
+  CI_AUTH_TTL_MS,
+  CI_AUTH_REFRESH_AHEAD_MS,
+  CI_SUBSCRIPTIONS_KEY,
+  MAX_CI_SUBSCRIPTIONS,
+  ciRepositoryName,
+} from "../src/github-ci";
+import { Agent } from "../src/agent";
+import { watchTransactionCost } from "./durable-transaction-cost";
+import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import { ReviewHandoffs } from "../src/review-handoff";
 import { GitHubIngress } from "../src/github-ingress";
@@ -63,10 +75,10 @@ const profile = {
 
 const privateEntry = new GitHubIngress(createExecutionContext(), env);
 
-async function signature(body: string) {
+async function signature(body: string, keySecret = secret) {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(keySecret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -85,6 +97,7 @@ async function hook<A>(
   event = "issue_comment",
   suppliedSignature?: string,
   entry = privateEntry,
+  delivery = crypto.randomUUID(),
 ) {
   const body = JSON.stringify(value);
 
@@ -95,7 +108,7 @@ async function hook<A>(
       headers: {
         "X-GitHub-Event": event,
         "X-Hub-Signature-256": suppliedSignature ?? (await signature(body)),
-        "X-GitHub-Delivery": crypto.randomUUID(),
+        "X-GitHub-Delivery": delivery,
       },
       body,
     },
@@ -248,6 +261,550 @@ it("validates signatures over raw bytes and rejects unauthorized installations a
       204,
     );
   expect((await hook(payload)).status).toBe(503);
+});
+
+const failedJob = {
+  action: "completed",
+  installation: { id: 7 },
+  repository: { full_name: "example/project" },
+  workflow_job: { run_id: 42, head_sha: "a".repeat(40), conclusion: "failure" },
+};
+
+const ciAuth = () => env.GITHUB_INBOX.getByName(CI_AUTH_NAME);
+const owner = () => env.AGENT.getByName("owner");
+
+async function seedCiAuth() {
+  expect((await hook({ ...failedJob, action: "queued" }, "workflow_job")).status).toBe(204);
+}
+
+it("authenticates through the unchanged public ingress with an empty CI index and bootstraps from owner once", async () => {
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const receive = vi.spyOn(GitHubInbox.prototype, "receiveCiWebhook");
+  const publish = vi.spyOn(GitHubInbox.prototype, "publishCiAuth");
+
+  const ownerIo = await runInDurableObject(owner(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+  }));
+
+  const authIo = await runInDurableObject(ciAuth(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+    ...watchTransactionCost(state.storage),
+  }));
+
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  expect(sync).toHaveBeenCalledTimes(1);
+  expect(ownerIo.get.mock.calls.map(([key]) => key).sort()).toEqual([
+    "github:accounts",
+    "github:connected",
+    "github:webhook",
+  ]);
+  expect(ownerIo.put).not.toHaveBeenCalled();
+  expect(receive).toHaveBeenCalledTimes(2);
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(authIo.get.mock.calls).toEqual([[CI_AUTH_KEY], [CI_AUTH_KEY]]);
+  expect(authIo.put).not.toHaveBeenCalled();
+  expect(authIo.reads.mock.calls).toEqual([[CI_AUTH_KEY]]);
+  expect(authIo.writes.mock.calls).toEqual([[CI_AUTH_KEY]]);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  expect(sync).toHaveBeenCalledTimes(1);
+  expect((await hook({ ...failedJob, action: "queued" }, "workflow_job")).status).toBe(204);
+  expect((await hook({ ...failedJob, installation: { id: 9 } }, "workflow_job")).status).toBe(403);
+  expect((await hook(failedJob, "workflow_job", "sha256=" + "0".repeat(64))).status).toBe(401);
+  expect((await hook({ malformed: true }, "check_suite")).status).toBe(204);
+});
+
+it("fails closed when missing or stale CI authentication cannot sync with owner", async () => {
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockRejectedValue(brokenStubError());
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  await runInDurableObject(ciAuth(), (_, state) =>
+    state.storage.put(CI_AUTH_KEY, { version: 0, secret }),
+  );
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  expect(sync).toHaveBeenCalledTimes(1);
+  sync.mockRestore();
+  const retry = Date.now() + 5_001;
+  vi.spyOn(Date, "now").mockReturnValue(retry);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+});
+
+it("revokes the old CI secret and allowlist when owner settings change", async () => {
+  await seedCiAuth();
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  const replacement = "a-different-test-webhook-secret-for-rotation";
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("github:ingress", "https://ingress.example.com/hooks/github"),
+  );
+  mockFetch(async (url) =>
+    new URL(String(url)).pathname === "/app"
+      ? Response.json({ permissions: { issues: "read" }, events: ["issue_comment"] })
+      : Response.json({ id: 7 }),
+  );
+
+  expect(await owner().githubConfigureWebhook({ secret: replacement, senders: [] })).toMatchObject({
+    configured: true,
+  });
+  const signed = await signature(JSON.stringify(failedJob), replacement);
+  expect((await hook(failedJob, "workflow_job", signed)).status).toBe(202);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(401);
+
+  expect(await owner().githubConfigureAccounts({ accounts: ["other"] })).toEqual({
+    accounts: ["other"],
+  });
+  expect((await hook(failedJob, "workflow_job", signed)).status).toBe(403);
+});
+
+it("does not use a revoked snapshot if rotation commits but publishing the new snapshot fails", async () => {
+  await seedCiAuth();
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("github:ingress", "https://ingress.example.com/hooks/github"),
+  );
+  mockFetch(async (url) =>
+    new URL(String(url)).pathname === "/app"
+      ? Response.json({ permissions: { issues: "read" }, events: ["issue_comment"] })
+      : Response.json({ id: 7 }),
+  );
+
+  const publish = await runInDurableObject(ciAuth(), (_, state) =>
+    vi.spyOn(state.storage, "transaction").mockRejectedValue(new Error("CI auth unavailable")),
+  );
+
+  const replacement = "the-new-secret-after-interrupted-publish";
+
+  try {
+    expect(
+      await owner().githubConfigureWebhook({ secret: replacement, senders: [] }),
+    ).toHaveProperty("error");
+    expect(
+      await runInDurableObject(
+        ciAuth(),
+        async (_, state) =>
+          (await state.storage.get<{ snapshot?: unknown }>(CI_AUTH_KEY))?.snapshot === undefined,
+      ),
+    ).toBe(true);
+    expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  } finally {
+    publish.mockRestore();
+  }
+
+  const retry = Date.now() + 5_001;
+  vi.spyOn(Date, "now").mockReturnValue(retry);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(401);
+  expect(
+    (await hook(failedJob, "workflow_job", await signature(JSON.stringify(failedJob), replacement)))
+      .status,
+  ).toBe(202);
+});
+
+it("rejects delayed publication from before credential invalidation", async () => {
+  await seedCiAuth();
+  const auth = ciAuth();
+  const previous = await auth.invalidateCiAuth();
+  const fence = await auth.invalidateCiAuth();
+
+  expect(await auth.publishCiAuth(previous, { version: 1, secret, accounts: [] })).toBe(false);
+  expect(await runInDurableObject(auth, (_, state) => state.storage.get(CI_AUTH_KEY))).toEqual({
+    fence,
+  });
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+});
+
+it.each(["undated", "expired"])(
+  "refreshes a %s auth snapshot after rollback and secret rotation",
+  async (snapshot) => {
+    await seedCiAuth();
+    const now = Date.now();
+    const replacement = "the-new-secret-from-the-pre-fence-build";
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.put("github:webhook", { ...profile, secret: replacement }),
+    );
+
+    if (snapshot === "undated") {
+      await runInDurableObject(ciAuth(), async (_, state) => {
+        const record = await state.storage.get<CiAuthRecord>(CI_AUTH_KEY);
+
+        if (!record) throw new Error("Missing CI auth record");
+        await state.storage.put(CI_AUTH_KEY, { fence: record.fence, snapshot: record.snapshot });
+      });
+    } else vi.spyOn(Date, "now").mockReturnValue(now + CI_AUTH_TTL_MS);
+
+    await abortAllDurableObjects();
+    const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+    const signed = await signature(JSON.stringify(failedJob), replacement);
+
+    const results = await Promise.all([
+      hook(failedJob, "workflow_job", signed),
+      hook(failedJob, "workflow_job", signed),
+      hook(failedJob, "workflow_job", signed),
+    ]);
+
+    expect(results.map((response) => response.status)).toEqual([202, 202, 202]);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect((await hook(failedJob, "workflow_job")).status).toBe(401);
+    expect((await hook(failedJob, "workflow_job", signed)).status).toBe(202);
+  },
+);
+
+it("hands out one refresh lease without auth calling the owner", async () => {
+  const read = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const body = JSON.stringify(failedJob);
+  const signed = await signature(body);
+  const bytes = new Uint8Array(new TextEncoder().encode(body)).buffer;
+  const request = () => ciAuth().receiveCiWebhook(bytes, signed, "workflow_job");
+  const first = await request();
+  expect(first).toMatchObject({ status: 503, refresh: { fence: null } });
+
+  if (!first.refresh) throw new Error("Missing refresh lease");
+  const follower = request();
+  await ciAuth().failCiAuthRefresh(first.refresh.id);
+  expect(await follower).toEqual({ status: 503 });
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("fails closed when the lease holder returns without publishing", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const body = JSON.stringify(failedJob);
+  const signed = await signature(body);
+  const bytes = new Uint8Array(new TextEncoder().encode(body)).buffer;
+  const first = await ciAuth().receiveCiWebhook(bytes, signed, "workflow_job");
+  expect(first).toMatchObject({ status: 503, refresh: { fence: null } });
+
+  const ownerRead = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+  clock.mockReturnValue(now + 4_990);
+
+  const followers = await Promise.all(
+    Array.from({ length: 4 }, () => hook(failedJob, "workflow_job")),
+  );
+
+  expect(followers.map(({ status }) => status)).toEqual([503, 503, 503, 503]);
+  expect(ownerRead).not.toHaveBeenCalled();
+  expect(route).not.toHaveBeenCalled();
+
+  clock.mockReturnValue(now + 5_000);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  expect(ownerRead).toHaveBeenCalledTimes(1);
+});
+
+it.each(["ahead", "expired", "failed", "lost"] as const)(
+  "handles concurrent signed deliveries with a %s refresh lease",
+  async (kind) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    await seedCiAuth();
+    clock.mockReturnValue(now + CI_AUTH_TTL_MS - (kind === "ahead" ? CI_AUTH_REFRESH_AHEAD_MS : 0));
+    const original = Agent.prototype.readGithubCiAuth;
+    let released = false;
+
+    const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockImplementation(async function (
+      this: Agent,
+    ) {
+      for (let i = 0; !released && i < 150; i++) await scheduler.wait(10);
+
+      if (!released) throw new Error("Refresh test did not release owner");
+
+      if (kind === "failed") throw brokenStubError();
+
+      return original.call(this);
+    });
+
+    const publish = vi.spyOn(GitHubInbox.prototype, "publishCiAuth");
+    const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+    const auth = vi.spyOn(GitHubInbox.prototype, "receiveCiWebhook");
+    const context = createExecutionContext();
+    const entry = new GitHubIngress(context, env);
+    const send = () => hook(failedJob, "workflow_job", undefined, entry);
+    const lead = send();
+    await expect.poll(() => sync.mock.calls.length).toBe(1);
+    const followers = Promise.all(Array.from({ length: 7 }, send));
+
+    try {
+      if (kind === "ahead") {
+        expect([await lead, ...(await followers)].map(({ status }) => status)).toEqual(
+          Array(8).fill(202),
+        );
+        expect(route).toHaveBeenCalledTimes(8);
+        expect(publish).not.toHaveBeenCalled();
+      } else {
+        await expect.poll(() => auth.mock.calls.length).toBe(8);
+        expect(route).not.toHaveBeenCalled();
+
+        if (kind === "lost") clock.mockReturnValue(now + CI_AUTH_TTL_MS + 5_001);
+      }
+    } finally {
+      released = true;
+    }
+
+    const statuses = [await lead, ...(await followers)].map(({ status }) => status);
+    await expect.poll(() => publish.mock.calls.length).toBe(kind === "failed" ? 0 : 1);
+    expect(statuses).toEqual(Array(8).fill(kind === "failed" || kind === "lost" ? 503 : 202));
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(kind === "failed" ? 0 : 1);
+    expect(route).toHaveBeenCalledTimes(kind === "failed" || kind === "lost" ? 0 : 8);
+
+    if (kind === "ahead")
+      await expect
+        .poll(() =>
+          runInDurableObject(
+            ciAuth(),
+            async (_, state) => (await state.storage.get<CiAuthRecord>(CI_AUTH_KEY))?.publishedAt,
+          ),
+        )
+        .toBe(now + CI_AUTH_TTL_MS - CI_AUTH_REFRESH_AHEAD_MS);
+  },
+);
+
+it("does not admit a delivery whose authentication snapshot expires during verification", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  await seedCiAuth();
+  const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  clock.mockReturnValue(now + CI_AUTH_TTL_MS - 1);
+
+  const installation = mockFetch(async (url) => {
+    expect(new URL(String(url)).pathname).toBe("/repos/example/project/installation");
+    clock.mockReturnValue(now + CI_AUTH_TTL_MS);
+
+    return Response.json({ id: 7 });
+  });
+
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  expect(installation).toHaveBeenCalledTimes(1);
+  expect(route).not.toHaveBeenCalled();
+  expect(sync).not.toHaveBeenCalled();
+});
+
+it("expires CI authentication even while the owner is unavailable", async () => {
+  await seedCiAuth();
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now + CI_AUTH_TTL_MS);
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockRejectedValue(brokenStubError());
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  expect(sync).toHaveBeenCalledTimes(1);
+});
+
+it.each(["receiveCiWebhook", "ciSubscribers"] as const)(
+  "retries a reset once at %s without retrying overload",
+  async (method) => {
+    await seedCiAuth();
+    const repo = ciRepositoryName(failedJob.repository.full_name);
+
+    const getByName = vi.fn((name: string) => {
+      const stub = env.GITHUB_INBOX.getByName(name);
+
+      return {
+        receiveCiWebhook: (...args: Parameters<typeof stub.receiveCiWebhook>) =>
+          method === "receiveCiWebhook" ? auth(...args) : stub.receiveCiWebhook(...args),
+        ciSubscribers: (...args: Parameters<typeof stub.ciSubscribers>) =>
+          method === "ciSubscribers" ? route(...args) : stub.ciSubscribers(...args),
+      };
+    });
+
+    const auth = vi.fn((...args: Parameters<ReturnType<typeof ciAuth>["receiveCiWebhook"]>) =>
+      ciAuth().receiveCiWebhook(...args),
+    );
+
+    const routing = env.GITHUB_INBOX.getByName(repo);
+    const route = vi.fn((repository: string) => routing.ciSubscribers(repository));
+    const call = method === "receiveCiWebhook" ? auth : route;
+
+    const entry = new GitHubIngress(createExecutionContext(), {
+      ...env,
+      GITHUB_INBOX: new Proxy(env.GITHUB_INBOX, {
+        get: (_, key) => (key === "getByName" ? getByName : undefined),
+      }),
+    });
+
+    call.mockRejectedValueOnce(brokenStubError());
+    expect((await hook(failedJob, "workflow_job", undefined, entry)).status).toBe(202);
+    expect(call).toHaveBeenCalledTimes(2);
+    call.mockClear().mockRejectedValueOnce(Object.assign(brokenStubError(), { overloaded: true }));
+    expect((await hook(failedJob, "workflow_job", undefined, entry)).status).toBe(500);
+    expect(call).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("caps fanout and reclaims expired subscription slots on mutation", async () => {
+  const repository = failedJob.repository.full_name;
+  const routing = env.GITHUB_INBOX.getByName(ciRepositoryName(repository));
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+
+  const add = (id: number, deadlineAt: number) =>
+    routing.setCiSubscription(
+      { repository, id: String(id), deadlineAt },
+      sessionObjectNameOf(`a${String(id).padStart(15, "0")}`),
+      true,
+    );
+
+  for (let i = 0; i < MAX_CI_SUBSCRIPTIONS; i++)
+    expect(await add(i, now + (i === 0 ? 1 : 60_000))).toBe(true);
+  expect(await add(MAX_CI_SUBSCRIPTIONS, now + 60_000)).toBe(false);
+  expect(await routing.ciSubscribers(repository)).toHaveLength(MAX_CI_SUBSCRIPTIONS);
+  clock.mockReturnValue(now + 1);
+  expect(await routing.ciSubscribers(repository)).toHaveLength(MAX_CI_SUBSCRIPTIONS - 1);
+  expect(await add(MAX_CI_SUBSCRIPTIONS, now + 60_000)).toBe(true);
+
+  const index = await runInDurableObject(routing, (_, state) =>
+    state.storage.get<Record<string, { session: string; expires: number }>>(CI_SUBSCRIPTIONS_KEY),
+  );
+
+  expect(Object.keys(index ?? {})).toHaveLength(MAX_CI_SUBSCRIPTIONS);
+  expect(index).not.toHaveProperty(`${sessionObjectNameOf("a000000000000000")}:0`);
+});
+
+const meterCiStorage = (storage: DurableObjectStorage) => ({
+  ...watchTransactionCost(storage),
+  read: vi.spyOn(storage, "get"),
+  put: vi.spyOn(storage, "put"),
+  remove: vi.spyOn(storage, "delete"),
+  alarm: vi.spyOn(storage, "setAlarm"),
+});
+
+const countCiIo = ({
+  read,
+  put,
+  remove,
+  alarm,
+  reads,
+  writes,
+}: ReturnType<typeof meterCiStorage>) => ({
+  reads: read.mock.calls.length + reads.mock.calls.length,
+  writes:
+    put.mock.calls.length +
+    remove.mock.calls.length +
+    alarm.mock.calls.length +
+    writes.mock.calls.length,
+});
+
+it.each(["warm", "refreshing"] as const)(
+  "accepts 45 concurrent signed CI deliveries with a %s snapshot",
+  async (mode) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    await seedCiAuth();
+    const ahead = mode === "refreshing";
+
+    if (ahead) clock.mockReturnValue(now + CI_AUTH_TTL_MS - CI_AUTH_REFRESH_AHEAD_MS);
+
+    const ownerIo = await runInDurableObject(owner(), (_, state) => meterCiStorage(state.storage));
+    const authIo = await runInDurableObject(ciAuth(), (_, state) => meterCiStorage(state.storage));
+
+    const repoIo = await runInDurableObject(
+      env.GITHUB_INBOX.getByName(ciRepositoryName(failedJob.repository.full_name)),
+      (_, state) => meterCiStorage(state.storage),
+    );
+
+    const original = Agent.prototype.readGithubCiAuth;
+    let released = false;
+
+    const ownerRead = vi
+      .spyOn(Agent.prototype, "readGithubCiAuth")
+      .mockImplementation(async function (this: Agent) {
+        for (let i = 0; !released && i < 400; i++) await scheduler.wait(10);
+
+        if (!released) throw new Error("Burst did not release the owner read");
+
+        return original.call(this);
+      });
+
+    const ownerWebhook = vi.spyOn(Agent.prototype, "githubWebhook");
+    const receive = vi.spyOn(GitHubInbox.prototype, "receiveCiWebhook");
+    const publish = vi.spyOn(GitHubInbox.prototype, "publishCiAuth");
+    const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+    const signed = await signature(JSON.stringify(failedJob));
+    const entry = new GitHubIngress(createExecutionContext(), env);
+    const send = () => hook(failedJob, "workflow_job", signed, entry);
+
+    try {
+      const first = send();
+
+      if (ahead) await expect.poll(() => ownerRead.mock.calls.length).toBe(1);
+      const burst = await Promise.all([first, ...Array.from({ length: 44 }, send)]);
+      expect(burst.map(({ status }) => status)).toEqual(Array(45).fill(202));
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      released = true;
+    }
+
+    if (ahead) await expect.poll(() => authIo.writes.mock.calls.length).toBe(1);
+    expect(ownerWebhook).not.toHaveBeenCalled();
+    expect(ownerRead).toHaveBeenCalledTimes(ahead ? 1 : 0);
+    expect(receive).toHaveBeenCalledTimes(45);
+    expect(publish).toHaveBeenCalledTimes(ahead ? 1 : 0);
+    expect(route).toHaveBeenCalledTimes(45);
+    expect(countCiIo(ownerIo)).toEqual({ reads: ahead ? 3 : 0, writes: 0 });
+    expect(countCiIo(authIo)).toEqual({ reads: ahead ? 46 : 45, writes: ahead ? 1 : 0 });
+    expect(countCiIo(repoIo)).toEqual({ reads: 45, writes: 0 });
+  },
+);
+
+it("pins warm CI owner, auth and routing I/O across a concurrent burst against the old owner path", async () => {
+  await seedCiAuth();
+
+  const stores = await Promise.all([
+    runInDurableObject(owner(), (_, state) => state.storage),
+    runInDurableObject(ciAuth(), (_, state) => state.storage),
+    runInDurableObject(
+      env.GITHUB_INBOX.getByName(ciRepositoryName(failedJob.repository.full_name)),
+      (_, state) => state.storage,
+    ),
+  ]);
+
+  const [ownerIo, authIo, routingIo] = stores.map(meterCiStorage);
+
+  const body = JSON.stringify(failedJob);
+  const signed = await signature(body);
+
+  const legacyRpc = vi.fn(() =>
+    owner().githubWebhook(
+      new Uint8Array(new TextEncoder().encode(body)).buffer,
+      signed,
+      "workflow_job",
+    ),
+  );
+
+  expect(await legacyRpc()).toMatchObject({ status: 202 });
+  expect(legacyRpc).toHaveBeenCalledTimes(1);
+  expect(countCiIo(ownerIo!)).toEqual({ reads: 3, writes: 1 });
+
+  for (const spy of Object.values(ownerIo!)) spy.mockClear();
+
+  const ownerRpc = vi.fn(() => {
+    throw new Error("CI must not call owner");
+  });
+
+  const entry = new GitHubIngress(createExecutionContext(), {
+    ...env,
+    AGENT: new Proxy(env.AGENT, { get: (_, key) => (key === "getByName" ? ownerRpc : undefined) }),
+  });
+
+  const size = 40;
+  const sharedDelivery = crypto.randomUUID();
+
+  const burst = await Promise.all(
+    Array.from({ length: size }, (_, index) =>
+      hook(
+        failedJob,
+        "workflow_job",
+        index % 4 === 0 ? "sha256=" + "0".repeat(64) : signed,
+        entry,
+        sharedDelivery,
+      ),
+    ),
+  );
+
+  expect(burst.map(({ status }) => status)).toEqual(
+    Array.from({ length: size }, (_, index) => (index % 4 === 0 ? 401 : 202)),
+  );
+  expect(ownerRpc).not.toHaveBeenCalled();
+  expect(countCiIo(ownerIo!)).toEqual({ reads: 0, writes: 0 });
+  expect(countCiIo(authIo!)).toEqual({ reads: 40, writes: 0 });
+  expect(countCiIo(routingIo!)).toEqual({ reads: 30, writes: 0 });
 });
 
 it("retries a code-update reset before the owner processes the delivery", async () => {

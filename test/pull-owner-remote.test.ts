@@ -1722,7 +1722,18 @@ it.each([
     checksPending = timeout;
 
     if (kind === "pr_checks" && !timeout) {
+      expect(
+        await githubHook("check_suite", {
+          action: "requested",
+          installation: { id: 7 },
+          repository: { full_name: repository },
+          check_suite: { head_sha: HEAD, pull_requests: [] },
+        }),
+      ).toBe(204);
+
+      const ownerIntake = vi.spyOn(Agent.prototype, "githubWebhook");
       const nudges = vi.spyOn(Agent.prototype, "nudgeCi");
+
       expect(
         await githubHook("check_suite", {
           action: "completed",
@@ -1731,7 +1742,17 @@ it.each([
           check_suite: { head_sha: HEAD, pull_requests: [] },
         }),
       ).toBe(202);
-      expect(nudges).not.toHaveBeenCalled();
+      expect(ownerIntake).not.toHaveBeenCalled();
+      expect(nudges.mock.calls).toEqual([
+        [
+          {
+            installationId: 7,
+            repository,
+            shas: [HEAD],
+            pulls: [],
+          },
+        ],
+      ]);
       expect((await wait())?.id).toBe(pending.id);
     }
 

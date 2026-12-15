@@ -1,3 +1,4 @@
+import type { CiSubscription } from "./github-ci";
 import { deliverTaskInput, INITIAL_TASK, taskAssignment } from "./task-state";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
@@ -268,8 +269,21 @@ type CiCurrentWait = {
   deadlineAt: number;
 
   nextPollAt: number;
+  subscriptionId?: string;
   poll?: PollState;
 };
+
+type CiSubscriptionChange = (subscription: CiSubscription, active: boolean) => Promise<boolean>;
+
+function subscriptionOf(wait: CurrentWait | undefined): CiSubscription | undefined {
+  if (!wait || !isCiWait(wait) || wait.subscriptionId === undefined) return undefined;
+
+  return {
+    repository: wait.target.repository,
+    id: wait.subscriptionId,
+    deadlineAt: wait.deadlineAt,
+  };
+}
 
 type NudgePoll = {
   target: CiTarget;
@@ -1002,11 +1016,10 @@ async function readReviews(
 ): Promise<ReviewInput | undefined> {
   if (!reads.pullReviews) return undefined;
 
+  const automatic = await (reads.automaticReview?.() ?? Promise.resolve(false));
+
   try {
-    const [read, automatic] = await Promise.all([
-      reads.pullReviews(target.repository, target.number),
-      reads.automaticReview?.() ?? Promise.resolve(false),
-    ]);
+    const read = await reads.pullReviews(target.repository, target.number);
 
     return { read, automatic, seen: seen.items, rounds: seen.rounds };
   } catch (error) {
@@ -1068,7 +1081,11 @@ async function poll(
   }
 }
 
-function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
+function ciWaitTask(
+  reads: () => CiReads,
+  nudgePolls: Map<string, NudgePoll>,
+  subscription?: CiSubscriptionChange,
+) {
   return defineTask<WaitInput, { phase: "start" } | PollState, WaitResult>({
     name: "app.ci-wait",
     version: 1,
@@ -1121,6 +1138,8 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
 
         if (!conversation) throw new Error("CI wait conversation missing");
         let rescheduled = false;
+        let added: CiSubscription | undefined;
+        let removed: CiSubscription | undefined;
 
         await runtime.commit(async (tx) => {
           const waits = await tx.doc(CiWaits, runtime.conversationId);
@@ -1137,11 +1156,18 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
           if (decision.kind === "poll") {
             current.nextPollAt = decision.at;
             current.poll = decision.state;
+
+            if (subscription) {
+              current.subscriptionId ??= id;
+              added = subscriptionOf(current);
+            }
+
             rescheduled = true;
 
             return { status: "sleeping", until: decision.at, checkpoint: decision.state };
           }
 
+          removed = subscriptionOf(current);
           delete waits.current;
           delete index.waits[String(task.id)];
 
@@ -1209,6 +1235,14 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
           };
         }, context);
 
+        if (removed) await subscription?.(removed, false);
+
+        if (added && subscription && (await subscription(added, true))) {
+          const latest = await runtime.snapshot(CiWaits, runtime.conversationId, context);
+
+          if (subscriptionOf(latest?.current)?.id !== added.id) await subscription(added, false);
+        }
+
         if (rescheduled && decision.kind === "poll") {
           const { headSha, runId } = decision.state;
           nudgePolls.set(id, {
@@ -1219,18 +1253,25 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
         }
       },
     },
-    abort: (task, runtime, context) => {
+    abort: async (task, runtime, context) => {
       const id = String(task.id);
       nudgePolls.delete(id);
+      let removed: CiSubscription | undefined;
 
-      return runtime.commit(async (tx) => {
+      await runtime.commit(async (tx) => {
         const waits = await tx.doc(CiWaits, runtime.conversationId);
 
-        if (String(waits.current?.taskId) === id) delete waits.current;
+        if (String(waits.current?.taskId) === id) {
+          removed = subscriptionOf(waits.current);
+          delete waits.current;
+        }
+
         delete (await tx.doc(CiWaitIndex)).waits[id];
 
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context);
+
+      if (removed) await subscription?.(removed, false);
     },
   });
 }
@@ -1869,8 +1910,9 @@ export class CiWaiter {
     private readonly sessions?: () => SessionWatch,
 
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
+    private readonly subscription?: CiSubscriptionChange,
   ) {
-    this.task = ciWaitTask(reads, this.nudgePolls);
+    this.task = ciWaitTask(reads, this.nudgePolls, subscription);
     this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
       finished: (conversationId, target, taskId) => {
         for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
@@ -2431,6 +2473,7 @@ export class CiWaiter {
         const working = implicit || (await workingIn(tx, subtree)) !== undefined;
         const waits = await tx.doc(CiWaits, conversationId);
         const previous = waits.current?.taskId;
+        const previousSubscription = subscriptionOf(waits.current);
 
         const input_: SessionWaitInput = {
           target: sessionTarget,
@@ -2469,6 +2512,7 @@ export class CiWaiter {
 
         return {
           previous,
+          previousSubscription,
           taskId,
 
           working: working || remoteBusy.length > 0 || homedBusy.length > 0,
@@ -2483,6 +2527,9 @@ export class CiWaiter {
 
       throw error;
     }
+
+    if (registered.previousSubscription)
+      await this.subscription?.(registered.previousSubscription, false);
 
     if (registered.previous)
       await this.harness.abortTask(registered.previous, context).catch(() => {});
@@ -2586,6 +2633,7 @@ export class CiWaiter {
     const replaced = await conversation.commit(async (tx) => {
       const waits = await tx.doc(CiWaits, conversationId);
       const previous = waits.current?.taskId;
+      const previousSubscription = subscriptionOf(waits.current);
 
       const input_: WaitInput = {
         target,
@@ -2606,6 +2654,7 @@ export class CiWaiter {
         task: await taskAssignment(tx, conversationId, "ci", String(taskId), now),
         ...input_,
         nextPollAt: Math.min(input_.deadlineAt, now + FIRST_POLL_MS),
+        ...(this.subscription && { subscriptionId: String(taskId) }),
       };
       const index = await tx.doc(CiWaitIndex);
 
@@ -2616,8 +2665,18 @@ export class CiWaiter {
         target,
       };
 
-      return { previous, taskId };
+      return { previous, previousSubscription, taskId, added: subscriptionOf(waits.current) };
     }, context);
+
+    if (replaced.previousSubscription)
+      await this.subscription?.(replaced.previousSubscription, false);
+
+    if (replaced.added && this.subscription && (await this.subscription(replaced.added, true))) {
+      const latest = await this.harness.snapshot(CiWaits, conversationId, context);
+
+      if (subscriptionOf(latest?.current)?.id !== replaced.added.id)
+        await this.subscription(replaced.added, false);
+    }
 
     if (replaced.previous) await this.harness.abortTask(replaced.previous, context).catch(() => {});
 

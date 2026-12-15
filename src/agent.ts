@@ -337,6 +337,7 @@ import {
   SlackDelivery,
   verifySlackSignature,
 } from "./slack-events";
+import { ciRepositoryName } from "./github-ci";
 import { GitHub, PullOwner, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
@@ -2905,6 +2906,8 @@ export class Agent extends DurableObject<Env> {
     () => (sandboxId, jobId) => this.env.SANDBOX.getByName(sandboxId).shellJobStatus(jobId),
   );
 
+  private confirmedCiSubscription?: string;
+
   private readonly ciWaiter = new CiWaiter(
     () => this.harness,
     () => ({
@@ -2960,6 +2963,27 @@ export class Agent extends DurableObject<Env> {
       },
     }),
     (conversationId) => this.rowsChanged("writer:ci_wait", [String(conversationId)]),
+    this.role === "session"
+      ? async (subscription, active) => {
+          const name = this.ctx.id.name;
+
+          if (name === undefined || (active && this.confirmedCiSubscription === subscription.id))
+            return false;
+
+          if (!active && this.confirmedCiSubscription === subscription.id)
+            this.confirmedCiSubscription = undefined;
+
+          const accepted = await this.env.GITHUB_INBOX.getByName(
+            ciRepositoryName(subscription.repository),
+          )
+            .setCiSubscription(subscription, name, active)
+            .catch(() => false);
+
+          if (active && accepted) this.confirmedCiSubscription = subscription.id;
+
+          return accepted;
+        }
+      : undefined,
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
@@ -3132,7 +3156,12 @@ export class Agent extends DurableObject<Env> {
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
-      GitHub.layer(ctx.storage, env, this.borrowedGitHub),
+      GitHub.layer(
+        ctx.storage,
+        env,
+        this.borrowedGitHub,
+        this.role === "owner" ? env.GITHUB_INBOX : undefined,
+      ),
       GitHubAuth.layer(ctx.storage),
     );
     this.slackServices = SlackHostService.layer({
@@ -14143,6 +14172,14 @@ export class Agent extends DurableObject<Env> {
     if (pending) return true;
 
     return await this.remoteDeliveryLive(publicId, delivery);
+  }
+
+  readGithubCiAuth() {
+    this.ownerOnly();
+
+    return Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.readCiAuth()).pipe(Effect.provide(this.services)),
+    );
   }
 
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
