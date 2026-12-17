@@ -5,12 +5,13 @@ import { env, exports as entrypoints } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GITHUB_APP_READ_PERMISSIONS } from "../src/github-permissions";
-import { GitHubRequest } from "../src/github-contracts";
+import { GitHubRequest, Repository } from "../src/github-contracts";
 import { GitHub } from "../src/github";
 import { pruneSnapshots } from "../src/github-comments";
 import { extractImages } from "../src/github-images";
 import { storeImages } from "../src/images";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -670,6 +671,8 @@ it("discovers App repositories and durably enrolls them without changing GitHub 
     description: "Example project",
   };
 
+  let repoId = 101;
+
   const fetch = mockFetch(async (url, init) => {
     const path = new URL(String(url)).pathname;
 
@@ -680,7 +683,10 @@ it("discovers App repositories and durably enrolls them without changing GitHub 
       ]);
 
     if (path === "/app/installations/7/access_tokens") {
-      expect(JSON.parse(String(init?.body))).toEqual({ permissions: GITHUB_APP_READ_PERMISSIONS });
+      expect(JSON.parse(String(init?.body))).toEqual({
+        ...(String(init?.body).includes('"repositories"') && { repositories: ["project"] }),
+        permissions: GITHUB_APP_READ_PERMISSIONS,
+      });
 
       return Response.json({
         token: "private-installation-token",
@@ -688,11 +694,17 @@ it("discovers App repositories and durably enrolls them without changing GitHub 
       });
     }
 
+    if (path === `/repos/${repository}/installation`) return Response.json({ id: 7 });
+
+    if (path.toLowerCase() === `/repos/${repository}`)
+      return Response.json({ id: repoId, default_branch: info.defaultBranch });
+
     if (path === "/installation/repositories")
       return Response.json({
         repositories: [
           {
             full_name: repository,
+            id: repoId,
             default_branch: info.defaultBranch,
             private: true,
             description: info.description,
@@ -723,6 +735,15 @@ it("discovers App repositories and durably enrolls them without changing GitHub 
   await abortAllDurableObjects();
   expect(await list()).toEqual({ repositories: [info] });
   expect(await list(true)).toEqual({ repositories: [{ ...info, registered: true }] });
+  expect((await setWorkflowPush(repository, true)).status).toBe(200);
+  expect(await list(true)).toEqual({
+    repositories: [{ ...info, registered: true, allowWorkflowPush: true }],
+  });
+  repoId = 202;
+  expect(await list(true)).toEqual({ repositories: [{ ...info, registered: true }] });
+  repoId = 101;
+  expect((await post("/api/integrations/github/repositories", { repository })).status).toBe(200);
+  expect(await list()).toEqual({ repositories: [{ ...info, workflowPushRepositoryId: 101 }] });
   expect(
     (await post("/api/integrations/github/repositories", { repository: "denied/project" })).status,
   ).toBe(409);
@@ -753,6 +774,11 @@ it("discovers App repositories and durably enrolls them without changing GitHub 
     body: JSON.stringify({ accounts: ["example"] }),
   });
   expect(await list()).toEqual({ repositories: [] });
+  expect(
+    (await post("/api/integrations/github/repositories", { repository, allowWorkflowPush: true }))
+      .status,
+  ).toBe(200);
+  expect(await list()).toEqual({ repositories: [info] });
 });
 
 it("resolves enrolled short names case-insensitively and asks instead of guessing on ambiguity", async () => {
@@ -4944,6 +4970,302 @@ it("scopes a git grant to the one repository, read for a fetch and code for a pu
     `Basic ${btoa("x-access-token:read-token")}`,
     `Basic ${btoa("x-access-token:code-token")}`,
   ]);
+});
+
+const repositorySettings = "/api/integrations/github/repositories";
+
+function setWorkflowPush(
+  repository: string,
+  allowWorkflowPush: boolean,
+  requestHeaders: HeadersInit = headers,
+) {
+  return SELF.fetch(`https://worker${repositorySettings}`, {
+    method: "PUT",
+    headers: requestHeaders,
+    body: JSON.stringify({ repository, allowWorkflowPush }),
+  });
+}
+
+async function enrolledWorkflowFixtures() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const entry = { defaultBranch: "main", private: true, description: null };
+
+    await state.storage.put("github:repositories", [
+      { ...entry, fullName: repository },
+      { ...entry, fullName: "example/other" },
+    ]);
+  });
+}
+
+it("allows only owner settings to change workflow push opt-ins on enrolled repos", async () => {
+  await connect();
+  await enrolledWorkflowFixtures();
+
+  const settings = async () =>
+    (await SELF.fetch(`https://worker${repositorySettings}`, { headers })).json();
+
+  const initial = await settings();
+
+  expect((await setWorkflowPush(repository, true, { ...headers, Cookie: "" })).status).toBe(401);
+  expect(
+    (await setWorkflowPush(repository, true, { ...headers, Origin: "https://example.org" })).status,
+  ).toBe(403);
+  expect(
+    (
+      await post("/api/integrations/github/execute", {
+        operation: { action: "enroll_repository", repository, allowWorkflowPush: true },
+      })
+    ).status,
+  ).toBe(400);
+  const session = env.AGENT.getByName(`session-${crypto.randomUUID()}`);
+
+  await runInDurableObject(session, async (agent) => {
+    expect(() => agent.githubEnrollRepository(repository, false, true)).toThrow("owner only");
+  });
+  expect(await settings()).toEqual(initial);
+  expect((await setWorkflowPush("example/unenrolled", true)).status).toBe(409);
+
+  mockFetch(async (input) => {
+    const path = new URL(String(input)).pathname;
+
+    if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (path.endsWith("/access_tokens"))
+      return Response.json({
+        token: "read-token",
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+
+    if (path === `/repos/${repository}`) return Response.json({ id: 101, default_branch: "main" });
+
+    throw new Error(`Unexpected GitHub request: ${path}`);
+  });
+
+  expect((await setWorkflowPush("EXAMPLE/PROJECT", true)).status).toBe(200);
+  await abortAllDurableObjects();
+  expect(await settings()).toMatchObject({
+    repositories: [
+      { fullName: repository, workflowPushRepositoryId: 101 },
+      { fullName: "example/other" },
+    ],
+  });
+
+  const previousEnrollment = Schema.Array(
+    Schema.Struct({
+      fullName: Repository,
+      defaultBranch: Schema.String,
+      private: Schema.Boolean,
+      description: Schema.NullOr(Schema.String),
+    }),
+  );
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const records = Schema.decodeUnknownSync(previousEnrollment)(
+      await state.storage.get("github:repositories"),
+    );
+
+    expect(records.map((record) => record.fullName)).toEqual([repository, "example/other"]);
+  });
+});
+
+it("isolates workflow push permissions from ordinary grants and keeps the existing push guards", async () => {
+  await connect();
+  await enrolledWorkflowFixtures();
+  const config = workspaceConfig({ repository }, "65");
+  const other = workspaceConfig({ repository: "example/other" }, "66");
+  const { sandbox } = await gitSandbox(config, `session-${crypto.randomUUID()}`);
+  const otherSandbox = (await gitSandbox(other)).sandbox;
+
+  const codePermissions = {
+    pull_requests: "write",
+    issues: "write",
+    contents: "write",
+    metadata: "read",
+    actions: "read",
+    checks: "read",
+    statuses: "read",
+  };
+
+  const minted: unknown[] = [];
+  const forwarded: string[] = [];
+  let appHasGrant = false;
+  let repoId = 101;
+  let pauseElevatedLookup = false;
+  let toggleDuringMint = false;
+
+  mockFetch(async (input, init) => {
+    const url = new URL(String(input));
+
+    if (url.hostname === "github.com") {
+      const token = atob(new Headers(init?.headers).get("Authorization")?.slice(6) ?? "");
+      forwarded.push(token);
+
+      return init?.method === "GET" || token.endsWith(":workflows")
+        ? new Response("OK")
+        : new Response("GitHub refused the workflow update", { status: 403 });
+    }
+
+    if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (url.pathname.endsWith("/access_tokens")) {
+      const body = await new Response(String(init?.body)).json<{
+        repositories?: string[];
+        repository_ids?: number[];
+        permissions: Record<string, string>;
+      }>();
+
+      const mode = body.permissions.workflows === "write" ? "workflows" : body.permissions.contents;
+
+      if (body.permissions.actions === "read" && body.permissions.contents === "write")
+        minted.push(body);
+
+      if (mode === "workflows" && !appHasGrant)
+        return Response.json({ message: "Permissions are not granted" }, { status: 422 });
+
+      if (mode === "workflows" && toggleDuringMint) {
+        toggleDuringMint = false;
+        expect((await setWorkflowPush(repository, false)).status).toBe(200);
+        expect((await setWorkflowPush(repository, true)).status).toBe(200);
+      }
+
+      return Response.json({
+        token: `${body.repository_ids?.[0] ?? body.repositories?.[0]}:${mode}`,
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+      });
+    }
+
+    if (url.pathname === `/repos/${repository}` || url.pathname === `/repos/${other.repository}`) {
+      if (
+        pauseElevatedLookup &&
+        new Headers(init?.headers).get("Authorization") === "Bearer 101:workflows"
+      ) {
+        pauseElevatedLookup = false;
+        expect((await setWorkflowPush(repository, false)).status).toBe(200);
+      }
+
+      return Response.json({
+        id: url.pathname.endsWith("/other") ? 202 : repoId,
+        default_branch: "main",
+        private: true,
+      });
+    }
+
+    throw new Error(`Unexpected GitHub request: ${url.pathname}`);
+  });
+
+  const push = (branch = config.branch, target = config, checkout = sandbox) => {
+    const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${branch}\0report-status\n`;
+
+    return gitRequest(
+      checkout,
+      target,
+      new Request(`http://github.workspace/${target.repository}.git/git-receive-pack`, {
+        method: "POST",
+        body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
+      }),
+    );
+  };
+
+  expect(await push()).toMatchObject({ status: 403, text: "GitHub refused the workflow update" });
+  expect(minted).toEqual([{ repositories: ["project"], permissions: codePermissions }]);
+  expect((await setWorkflowPush(repository, true)).status).toBe(200);
+
+  expect(await push("main")).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("default branch (main)"),
+  });
+  expect(minted).toHaveLength(1);
+  const missingGrant = await push();
+
+  expect(missingGrant.status).toBe(403);
+  expect(missingGrant.text).toContain("Workflows: Read and write");
+  expect(missingGrant.text).toContain("turn off Workflow pushes");
+  expect(forwarded).toEqual(["x-access-token:project:write"]);
+  appHasGrant = true;
+  expect((await push()).status).toBe(200);
+  expect((await push()).status).toBe(200);
+  expect(
+    (
+      await gitRequest(
+        sandbox,
+        config,
+        new Request(`http://github.workspace/${repository}.git/info/refs?service=git-receive-pack`),
+      )
+    ).status,
+  ).toBe(200);
+  expect(await push(other.branch, other, otherSandbox)).toMatchObject({ status: 403 });
+  repoId = 202;
+  expect(await push()).toMatchObject({ status: 403, text: "GitHub refused the workflow update" });
+  repoId = 101;
+  pauseElevatedLookup = true;
+  expect(await push()).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("no longer enabled"),
+  });
+  expect(await sandbox.gitGrant({ repository, write: true, workflowRepositoryId: 101 })).toEqual({
+    ok: false,
+    code: "workflows_refused",
+    message: expect.stringContaining("no longer enabled"),
+  });
+  expect(await push()).toMatchObject({ status: 403, text: "GitHub refused the workflow update" });
+  expect(forwarded).toEqual([
+    "x-access-token:project:write",
+    "x-access-token:101:workflows",
+    "x-access-token:101:workflows",
+    "x-access-token:project:write",
+    "x-access-token:other:write",
+    "x-access-token:project:write",
+    "x-access-token:project:write",
+  ]);
+  expect(minted).toEqual([
+    { repositories: ["project"], permissions: codePermissions },
+    { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
+    { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
+    { repositories: ["other"], permissions: codePermissions },
+  ]);
+
+  expect((await setWorkflowPush(repository, true)).status).toBe(200);
+  toggleDuringMint = true;
+  expect(await push()).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("no longer enabled"),
+  });
+  expect((await push()).status).toBe(200);
+  expect(minted.slice(4)).toEqual([
+    { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
+    { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
+  ]);
+
+  await runInDurableObject(sandbox, (instance) => {
+    const mintPolicy = instance["mintPolicy"].bind(instance);
+
+    instance["mintPolicy"] = async (host: string, input: GitFactsRequest) => {
+      const policy = await mintPolicy(host, input);
+
+      repoId = 202;
+      expect((await setWorkflowPush(repository, true)).status).toBe(200);
+
+      return policy;
+    };
+  });
+  expect(await push()).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("no longer enabled"),
+  });
+  expect(minted).toHaveLength(6);
+  expect(
+    await (
+      await execute({
+        action: "write_file",
+        repository,
+        branch: config.branch,
+        path: ".github/workflows/check.yml",
+        sha,
+        content: "name: Fixture",
+        message: "Fixture",
+      })
+    ).json(),
+  ).toMatchObject({ ok: false, code: "workflow_denied" });
 });
 
 it("keeps the git token in memory: the sandbox stores a name, never a credential", async () => {

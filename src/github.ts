@@ -122,7 +122,11 @@ const Installations = Schema.Array(
 const Token = Schema.Struct({ token: Schema.NonEmptyString, expires_at: Schema.String });
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 const RefResponse = Schema.Struct({ object: Schema.Struct({ sha: Sha }) });
-const RepoResponse = Schema.Struct({ default_branch: Schema.String });
+
+const RepoResponse = Schema.Struct({
+  default_branch: Schema.String,
+  id: Schema.optional(Schema.Int),
+});
 
 const RepoVisibility = Schema.Struct({
   private: Schema.Boolean,
@@ -1197,6 +1201,7 @@ export type DraftAuthority = (
 type GitHubBody =
   | {
       repositories?: readonly string[];
+      repository_ids?: readonly number[];
       permissions: Readonly<Record<string, string>>;
     }
   | { body: string }
@@ -1349,6 +1354,16 @@ function makeGitHub(
 ) {
   const setupPermit = Semaphore.makeUnsafe(1);
   const tokens = new Map<string, { value: string; expires: number }>();
+  let workflowGrantVersion = 0;
+
+  const workflowTokenPrefix = (repository: string) => `${repository.toLowerCase()}:code-workflows:`;
+
+  const evictWorkflowTokens = (repository: string) => {
+    workflowGrantVersion++;
+    const prefix = workflowTokenPrefix(repository);
+
+    for (const key of tokens.keys()) if (key.startsWith(prefix)) tokens.delete(key);
+  };
 
   const ciAuthSnapshot = Effect.gen(function* () {
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
@@ -1512,7 +1527,7 @@ function makeGitHub(
   const tokenFor = Effect.fn("GitHub.token")(function* (
     connected: typeof Connected.Type,
     repository: string,
-    scope: "read" | "write" | "code",
+    scope: "read" | "write" | "code" | { workflowRepositoryId: number; grantVersion: number },
     allowed?: readonly string[],
   ) {
     const owner = repository.split("/")[0];
@@ -1520,7 +1535,28 @@ function makeGitHub(
     if (!(allowed === undefined ? yield* accountAllowed(owner) : allowedAccount(allowed, owner)))
       return yield* accountRefusal(repository);
 
-    const key = `${repository}:${scope}`;
+    const permissions = {
+      read: GITHUB_APP_READ_PERMISSIONS,
+      write: GITHUB_APP_WRITE_PERMISSIONS,
+      code: GITHUB_APP_CODE_PERMISSIONS,
+    };
+
+    const request =
+      scope === "read" || scope === "write" || scope === "code"
+        ? {
+            key: `${repository}:${scope}`,
+            body: { repositories: [repository.split("/")[1]], permissions: permissions[scope] },
+          }
+        : {
+            key: `${workflowTokenPrefix(repository)}${scope.workflowRepositoryId}`,
+            grantVersion: scope.grantVersion,
+            body: {
+              repository_ids: [scope.workflowRepositoryId],
+              permissions: { ...GITHUB_APP_CODE_PERMISSIONS, workflows: "write" },
+            },
+          };
+
+    const key = request.key;
     const cached = tokens.get(key);
 
     if (cached && cached.expires > Date.now() + 300_000) return cached.value;
@@ -1530,16 +1566,29 @@ function makeGitHub(
       Effect.flatMap(decode(Schema.Struct({ id: Schema.Number }))),
     );
 
-    const name = repository.split("/")[1];
+    const result = yield* api(
+      `/app/installations/${installation.id}/access_tokens`,
+      appToken,
+      request.body,
+    ).pipe(
+      Effect.mapError((error) => {
+        if (!("repository_ids" in request.body)) return error;
 
-    const result = yield* api(`/app/installations/${installation.id}/access_tokens`, appToken, {
-      repositories: [name],
-      permissions: {
-        read: GITHUB_APP_READ_PERMISSIONS,
-        write: GITHUB_APP_WRITE_PERMISSIONS,
-        code: GITHUB_APP_CODE_PERMISSIONS,
-      }[scope],
-    }).pipe(Effect.flatMap(decode(Token)));
+        const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
+          error.details,
+        );
+
+        return Option.isSome(status) && (status.value.status === 403 || status.value.status === 422)
+          ? new OperationError({
+              operation: "github.token.workflows",
+              message:
+                "GitHub refused the workflow push token. Grant Workflows: Read and write on the GitHub App and accept the change on this installation, or turn off Workflow pushes for this repository in Settings → Repositories.",
+              details: error.details,
+            })
+          : error;
+      }),
+      Effect.flatMap(decode(Token)),
+    );
 
     const expires = yield* decode(Schema.Finite)(Date.parse(result.expires_at));
 
@@ -1549,7 +1598,9 @@ function makeGitHub(
         message: "GitHub returned an expired or invalid installation token",
         details: null,
       });
-    tokens.set(key, { value: result.token, expires });
+
+    if (request.grantVersion === undefined || request.grantVersion === workflowGrantVersion)
+      tokens.set(key, { value: result.token, expires });
 
     return result.token;
   });
@@ -1559,7 +1610,7 @@ function makeGitHub(
   const repositories = Effect.fn("GitHub.repositories")(function* () {
     const connected = yield* read();
     const appToken = yield* jwt(connected.app);
-    const found = new Map<string, typeof EnrolledRepository.Type>();
+    const found = new Map<string, typeof EnrolledRepository.Type & { repositoryId?: number }>();
     const seen = new Map<string, KnownRepository>();
 
     for (let page = 1; ; page++) {
@@ -1597,6 +1648,7 @@ function makeGitHub(
                   repositories: Schema.Array(
                     Schema.Struct({
                       full_name: Repository,
+                      id: Schema.optional(Schema.Int),
                       default_branch: Schema.optional(Schema.String),
                       private: Schema.optional(Schema.Boolean),
                       visibility: Schema.optional(Schema.NullOr(Schema.String)),
@@ -1627,6 +1679,7 @@ function makeGitHub(
             if (yield* accountAllowed(repository.full_name.split("/")[0]))
               found.set(key, {
                 fullName: repository.full_name,
+                repositoryId: repository.id,
                 defaultBranch: repository.default_branch ?? "main",
                 private: repository.private ?? false,
                 description: repository.description ?? null,
@@ -1745,13 +1798,29 @@ function makeGitHub(
     );
   });
 
-  const availableRepositories = Effect.gen(function* () {
-    const registered = new Set((yield* enrolled).map((repo) => repo.fullName.toLowerCase()));
+  const workflowPushRepositoryId = (repository: string) =>
+    Effect.map(
+      enrolled,
+      (entries) =>
+        entries.find((repo) => repo.fullName.toLowerCase() === repository.toLowerCase())
+          ?.workflowPushRepositoryId,
+    );
 
-    return (yield* repositories()).map((repo) => ({
-      ...repo,
-      registered: registered.has(repo.fullName.toLowerCase()),
-    }));
+  const availableRepositories = Effect.gen(function* () {
+    const registered = new Map(
+      (yield* enrolled).map((repo) => [repo.fullName.toLowerCase(), repo]),
+    );
+
+    return (yield* repositories()).map(({ repositoryId, ...repo }) => {
+      const record = registered.get(repo.fullName.toLowerCase());
+
+      return {
+        ...repo,
+        registered: record !== undefined,
+        ...(repositoryId !== undefined &&
+          record?.workflowPushRepositoryId === repositoryId && { allowWorkflowPush: true }),
+      };
+    });
   });
 
   const onboarding = Effect.gen(function* () {
@@ -1817,48 +1886,91 @@ function makeGitHub(
     return matches[0].fullName;
   });
 
-  const enrollRepository = Effect.fn("GitHub.enrollRepository")((repository: string) =>
-    setupPermit.withPermit(
-      Effect.gen(function* () {
-        const available = yield* repositories();
+  const enrollRepository = Effect.fn("GitHub.enrollRepository")(
+    (repository: string, allowWorkflowPush?: boolean) =>
+      setupPermit.withPermit(
+        Effect.gen(function* () {
+          const current = yield* enrolled;
+          const key = repository.toLowerCase();
+          const existing = current.find((repo) => repo.fullName.toLowerCase() === key);
 
-        const selected = available.find(
-          (repo) => repo.fullName.toLowerCase() === repository.toLowerCase(),
-        );
+          const selected =
+            allowWorkflowPush === undefined
+              ? (yield* repositories()).find((repo) => repo.fullName.toLowerCase() === key)
+              : (yield* accountAllowed(key.split("/")[0]))
+                ? existing
+                : undefined;
 
-        if (!selected)
-          return yield* Effect.fail(
-            new OperationError({
+          if (!selected)
+            return yield* Effect.fail(
+              new OperationError({
+                operation: "github.repositories.enroll",
+                message:
+                  allowWorkflowPush === undefined
+                    ? "Repository is not available to the GitHub App in an allowed account"
+                    : "Workflow push settings require an enrolled repository in an allowed account",
+                details: {},
+              }),
+            );
+
+          const workflowId =
+            allowWorkflowPush === true
+              ? (yield* authorize(selected.fullName, false)).repositoryId
+              : allowWorkflowPush === undefined &&
+                  "repositoryId" in selected &&
+                  selected.repositoryId === existing?.workflowPushRepositoryId
+                ? existing?.workflowPushRepositoryId
+                : undefined;
+
+          if (allowWorkflowPush === true && workflowId === undefined)
+            return yield* new OperationError({
               operation: "github.repositories.enroll",
-              message: "Repository is not available to the GitHub App in an allowed account",
-              details: {},
-            }),
+              message: "GitHub did not return a repository ID for this opt-in",
+              details: null,
+            });
+
+          const updated = {
+            fullName: selected.fullName,
+            defaultBranch: selected.defaultBranch,
+            private: selected.private,
+            description: selected.description,
+            ...(workflowId !== undefined && { workflowPushRepositoryId: workflowId }),
+          };
+
+          yield* attempt("github.repositories.save", () =>
+            storage.put(
+              "github:repositories",
+              existing
+                ? current.map((repo) => (repo === existing ? updated : repo))
+                : [...current, updated],
+            ),
           );
 
-        const current = (yield* enrolled).filter(
-          (repo) => repo.fullName.toLowerCase() !== repository.toLowerCase(),
-        );
+          if (
+            existing?.workflowPushRepositoryId !== undefined &&
+            existing.workflowPushRepositoryId !== workflowId
+          )
+            evictWorkflowTokens(repository);
 
-        current.push(selected);
-        yield* attempt("github.repositories.save", () =>
-          storage.put("github:repositories", current),
-        );
-
-        return { repository: selected };
-      }),
-    ),
+          return { repository: updated };
+        }),
+      ),
   );
 
   const removeRepository = Effect.fn("GitHub.removeRepository")((repository: string) =>
     setupPermit.withPermit(
       Effect.gen(function* () {
-        const current = (yield* enrolled).filter(
+        const records = yield* enrolled;
+
+        const current = records.filter(
           (repo) => repo.fullName.toLowerCase() !== repository.toLowerCase(),
         );
 
         yield* attempt("github.repositories.save", () =>
           storage.put("github:repositories", current),
         );
+
+        if (current.length !== records.length) evictWorkflowTokens(repository);
 
         return { removed: true };
       }),
@@ -4235,15 +4347,52 @@ function makeGitHub(
     yield* api(`/repos/${repository}/issues/${number}/comments`, token, { body });
   });
 
-  const authorize = Effect.fn("GitHub.authorize")(function* (repository: string, write: boolean) {
+  const authorize = Effect.fn("GitHub.authorize")(function* (
+    repository: string,
+    write: boolean,
+    workflowRepositoryId?: number,
+  ) {
     const connected = yield* read();
-    const token = yield* tokenFor(connected, repository, write ? "code" : "read");
+
+    const grantVersion = workflowGrantVersion;
+
+    const refused = () =>
+      new OperationError({
+        operation: "github.token.workflows",
+        message:
+          "Workflow pushes are no longer enabled for this repository. Check Settings → Repositories and try again.",
+        details: null,
+      });
+
+    if (
+      workflowRepositoryId !== undefined &&
+      (!write || (yield* workflowPushRepositoryId(repository)) !== workflowRepositoryId)
+    )
+      return yield* refused();
+
+    const token = yield* tokenFor(
+      connected,
+      repository,
+      workflowRepositoryId === undefined
+        ? write
+          ? "code"
+          : "read"
+        : { workflowRepositoryId, grantVersion },
+    );
 
     const info = yield* api(`/repos/${repository}`, token).pipe(
       Effect.flatMap(decode(RepoResponse)),
     );
 
-    return { token, defaultBranch: info.default_branch };
+    if (
+      workflowRepositoryId !== undefined &&
+      (info.id !== workflowRepositoryId ||
+        (yield* workflowPushRepositoryId(repository)) !== workflowRepositoryId ||
+        grantVersion !== workflowGrantVersion)
+    )
+      return yield* refused();
+
+    return { token, defaultBranch: info.default_branch, repositoryId: info.id };
   });
 
   const pullRequestSummary = Effect.fn("GitHub.pullRequestSummary")(function* (
@@ -4537,6 +4686,7 @@ function makeGitHub(
     accounts,
     configureAccounts,
     enrolledRepositories,
+    workflowPushRepositoryId,
     availableRepositories,
     onboarding,
     enrollRepository,
