@@ -151,6 +151,7 @@ type ContainerInitialization = InitializationTiming & {
   id: string;
   wasRunning: boolean;
   restoringSnapshot: boolean;
+  freshCheckout?: true;
   steps: InitializationTiming[];
 };
 
@@ -418,6 +419,36 @@ const readText = Effect.fn("Sandbox.readText")(function* (files: FileSystem, pat
   ).pipe(Effect.mapError(() => refuse(`${path} is not UTF-8 text; change it with shell instead`)));
 });
 
+type CheckoutCacheSource = "base" | "branch";
+
+type CheckoutCacheProvenance = { generation: string; source: CheckoutCacheSource };
+
+type StoredWorkspaceSetup = WorkspaceSetup & { cacheCheckout?: CheckoutCacheProvenance };
+
+const checkoutGenerationLabel = "checkout-gen";
+
+function checkoutSource(config: WorkspaceConfig, output: string) {
+  const lines = output.trimEnd().split("\n");
+  const last = lines.at(-1);
+  const branchSource = `origin/${config.branch}`;
+
+  if (lines[0] === "checkout: fresh") {
+    if (last === "checkout-source: base") return { notice: config.ref, cache: "base" as const };
+
+    if (!config.readOnly && last === "checkout-source: branch")
+      return { notice: branchSource, cache: "branch" as const };
+  }
+
+  return {
+    notice:
+      !config.readOnly &&
+      lines[0] === "checkout: reused" &&
+      last === `checkout-source: ${branchSource}`
+        ? branchSource
+        : config.ref,
+  };
+}
+
 const writeText = Effect.fn("Sandbox.writeText")(function* (
   files: FileSystem,
   path: string,
@@ -513,6 +544,8 @@ export class Sandbox extends DurableObject<Env> {
 
   private readonly detachable = new Map<string, Detachable>();
   private dependencySetup: Promise<void> | undefined;
+  private dependencyIntercepting = false;
+  private cacheCheckout?: { provenance: CheckoutCacheProvenance; readOnly?: true };
   private dependencyAbort: AbortController | undefined;
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
@@ -680,7 +713,12 @@ export class Sandbox extends DurableObject<Env> {
               container.start({
                 ...(snapshot
                   ? { containerSnapshot: { id: snapshot.id } }
-                  : { image: container.images.sandbox }),
+                  : {
+                      image: container.images.sandbox,
+                      ...(workspace && {
+                        labels: { [checkoutGenerationLabel]: initialization.id },
+                      }),
+                    }),
                 instance: "standard-3",
                 enableInternet: false,
               }),
@@ -700,10 +738,14 @@ export class Sandbox extends DurableObject<Env> {
           );
           this.dependencySetup = undefined;
           this.dependencyAbort = undefined;
+          this.dependencyIntercepting = false;
+          this.cacheCheckout = undefined;
           this.attachmentsSynced = false;
           this.jobSupervisorInstalled = false;
           this.jobProcesses.clear();
           yield* this.timeInitialization(initialization, "workspace.start", start);
+
+          if (workspace && !snapshot) initialization.freshCheckout = true;
         }
 
         if (workspace) {
@@ -712,11 +754,15 @@ export class Sandbox extends DurableObject<Env> {
           });
 
           const installInterceptors = Effect.gen({ self: this }, function* () {
-            yield* this.timeInitialization(
-              initialization,
-              "workspace.network.http",
-              attempt("workspace.network.http", () => container.interceptAllOutboundHttp(outbound)),
-            );
+            if (!this.dependencyIntercepting || firstProbeError)
+              yield* this.timeInitialization(
+                initialization,
+                "workspace.network.http",
+                attempt("workspace.network.http", () =>
+                  container.interceptAllOutboundHttp(outbound),
+                ),
+              );
+
             yield* this.timeInitialization(
               initialization,
               "workspace.network.https",
@@ -733,7 +779,7 @@ export class Sandbox extends DurableObject<Env> {
               initialization,
               "workspace.setup.read",
               attempt("workspace.setup.read", () =>
-                this.ctx.storage.get<WorkspaceSetup>("workspace:setup"),
+                this.ctx.storage.get<StoredWorkspaceSetup>("workspace:setup"),
               ),
             );
 
@@ -791,6 +837,27 @@ export class Sandbox extends DurableObject<Env> {
                 setup?.state === "installing" ||
                 setup?.state === "ready" ||
                 setup?.state === "warning");
+
+            const provenance = setup?.cacheCheckout;
+
+            if (
+              prepared &&
+              wasRunning &&
+              !initialization.restoringSnapshot &&
+              setup?.state === "installing" &&
+              provenance
+            ) {
+              if (this.cacheCheckout?.provenance.generation !== provenance.generation) {
+                const info = yield* attempt("workspace.cache.generation", () =>
+                  container.inspect(),
+                ).pipe(Effect.orElseSucceed(() => null));
+
+                this.cacheCheckout =
+                  info?.labels[checkoutGenerationLabel] === provenance.generation
+                    ? { provenance, readOnly: true }
+                    : undefined;
+              }
+            }
           }
         }
 
@@ -977,6 +1044,8 @@ export class Sandbox extends DurableObject<Env> {
         ...context,
         elapsedMs: Date.now() - started,
       });
+
+      return checkoutSource(config, result.stdout);
     }).pipe(
       Effect.onError((cause) =>
         Effect.gen({ self: this }, function* () {
@@ -1019,7 +1088,10 @@ export class Sandbox extends DurableObject<Env> {
     if (dependencies) status.dependencies = dependencies;
 
     return attempt("workspace.setup.status", () =>
-      this.ctx.storage.put("workspace:setup", status),
+      this.ctx.storage.put<StoredWorkspaceSetup>("workspace:setup", {
+        ...status,
+        ...(this.cacheCheckout && { cacheCheckout: this.cacheCheckout.provenance }),
+      }),
     ).pipe(
       Effect.tap(() =>
         Effect.logInfo({
@@ -1154,7 +1226,11 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  private recordRestore(workspace: WorkspaceConfig, checkpoint: WorkspaceCheckpoint | null) {
+  private recordRestore(
+    workspace: WorkspaceConfig,
+    checkpoint: WorkspaceCheckpoint | null,
+    source = workspace.ref,
+  ) {
     return attempt("workspace.restore.record", () =>
       this.ctx.storage.transaction(async (tx) => {
         const unsavedSince = await tx.get<number>("workspace:unsaved");
@@ -1174,7 +1250,7 @@ export class Sandbox extends DurableObject<Env> {
           restoredAt: Date.now(),
           unsavedSince,
           snapshot,
-          ref: workspace.ref,
+          ref: source,
           branch: workspace.branch,
         };
 
@@ -1199,6 +1275,7 @@ export class Sandbox extends DurableObject<Env> {
   private installDependencies = Effect.fn("Sandbox.installDependencies")(function* (
     this: Sandbox,
     container: Container,
+    cache?: Sandbox["cacheCheckout"],
   ) {
     const started = Date.now();
 
@@ -1208,22 +1285,43 @@ export class Sandbox extends DurableObject<Env> {
 
     if (!workspace) return undefined;
 
-    const token = crypto.randomUUID();
-
-    const setupOutbound = this.loopback.WorkspaceOutbound({
-      props: { ...workspace, dependencyCacheToken: token, sandbox: String(this.ctx.id) },
-    });
+    const token = cache ? crypto.randomUUID() : undefined;
 
     const ordinaryOutbound = this.loopback.WorkspaceOutbound({
       props: { ...workspace, sandbox: String(this.ctx.id) },
     });
 
+    const setupOutbound = token
+      ? this.loopback.WorkspaceOutbound({
+          props: {
+            ...workspace,
+            dependencyCacheToken: token,
+            ...(cache?.provenance.source === "branch" && {
+              dependencyCacheBranch: workspace.branch,
+            }),
+            ...(cache?.readOnly && { dependencyCacheReadOnly: true }),
+            sandbox: String(this.ctx.id),
+          },
+        })
+      : ordinaryOutbound;
+
+    const cacheEnv = token ? `DOLLY_DEPENDENCY_CACHE_TOKEN=${token} ` : "";
+
     return yield* Effect.acquireUseRelease(
-      attempt("workspace.cache.enable", () => container.interceptAllOutboundHttp(setupOutbound)),
+      attempt("workspace.cache.enable", async () => {
+        this.dependencyIntercepting = true;
+
+        try {
+          await container.interceptAllOutboundHttp(setupOutbound);
+        } catch (error) {
+          this.dependencyIntercepting = false;
+          throw error;
+        }
+      }),
       () =>
         Effect.gen({ self: this }, function* () {
           const result = yield* this.execute(
-            `DOLLY_DEPENDENCY_CACHE_TOKEN=${token} python3 /usr/local/lib/dolly-setup.py --once`,
+            `${cacheEnv}python3 /usr/local/lib/dolly-setup.py --once`,
             "/workspace/repo",
             900,
             container,
@@ -1249,7 +1347,14 @@ export class Sandbox extends DurableObject<Env> {
       () =>
         attempt("workspace.cache.disable", () =>
           container.interceptAllOutboundHttp(ordinaryOutbound),
-        ).pipe(Effect.orDie),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              this.dependencyIntercepting = false;
+            }),
+          ),
+          Effect.orDie,
+        ),
     ).pipe(Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))));
   });
 
@@ -1257,11 +1362,12 @@ export class Sandbox extends DurableObject<Env> {
     if (this.dependencySetup) return;
 
     const controller = new AbortController();
+    const cache = this.cacheCheckout;
     this.dependencyAbort = controller;
 
     this.dependencySetup = Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        const warning = yield* this.installDependencies(container).pipe(
+        const warning = yield* this.installDependencies(container, cache).pipe(
           Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))),
         );
 
@@ -1328,7 +1434,9 @@ export class Sandbox extends DurableObject<Env> {
       this.initialized = false;
     }
 
+    const previousInitialization = this.initialization;
     const container = yield* this.container();
+    const initialization = this.initialization;
 
     const info = {
       repository: config.repository,
@@ -1349,10 +1457,15 @@ export class Sandbox extends DurableObject<Env> {
       };
     }
 
+    this.cacheCheckout = undefined;
     yield* this.setupStatus("checkout");
-    yield* this.checkout(config);
+    const source = yield* this.checkout(config);
+    yield* this.recordRestore(config, null, source.notice);
+
+    if (initialization !== previousInitialization && initialization?.freshCheckout && source.cache)
+      this.cacheCheckout = { provenance: { generation: initialization.id, source: source.cache } };
+
     yield* this.setupStatus("installing");
-    yield* this.recordRestore(config, null);
     this.prepared = true;
     this.startDependencySetup(container);
 
@@ -2792,6 +2905,8 @@ export class Sandbox extends DurableObject<Env> {
           this.jobProcesses.clear();
           this.dependencySetup = undefined;
           this.dependencyAbort = undefined;
+          this.dependencyIntercepting = false;
+          this.cacheCheckout = undefined;
         }),
       ),
     );

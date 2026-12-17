@@ -6,7 +6,7 @@ const maxArchiveBytes = 512 * 1024 * 1024;
 export async function dependencyCache(
   request: Request,
   bucket: R2Bucket,
-  workspace: WorkspaceConfig,
+  workspace: WorkspaceConfig & { dependencyCacheBranch?: string; dependencyCacheReadOnly?: true },
   token?: string,
 ) {
   if (!token || request.headers.get("X-Dolly-Dependency-Cache") !== token)
@@ -26,12 +26,17 @@ export async function dependencyCache(
   )
     return new Response("Invalid dependency cache route", { status: 400 });
 
-  if (request.method !== "GET" && request.method !== "PUT")
-    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, PUT" } });
+  if (request.method !== "GET" && (request.method !== "PUT" || workspace.dependencyCacheReadOnly))
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { Allow: workspace.dependencyCacheReadOnly ? "GET" : "GET, PUT" },
+    });
 
   const scope = JSON.stringify({
     repository: workspace.repository.toLowerCase(),
-    ref: workspace.ref ?? "HEAD",
+    ...(workspace.dependencyCacheBranch === undefined
+      ? { ref: workspace.ref ?? "HEAD" }
+      : { workBranch: workspace.dependencyCacheBranch }),
     networkHosts: [...(workspace.networkHosts ?? [])].map((host) => host.toLowerCase()).sort(),
   });
 

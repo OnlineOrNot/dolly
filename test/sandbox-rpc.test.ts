@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import {
   CHECKPOINT_TIMEOUT_MS,
   checkoutDiagnosticsScript,
+  checkoutScript,
   restoreNotice,
   type WorkspaceSetup,
   type WorkspaceSnapshot,
@@ -342,10 +343,30 @@ function fakeContainer() {
       };
     },
     start(options: Parameters<Container["start"]>[0]) {
+      const labels = Object.entries(options?.labels ?? {});
+      const utf8 = new TextEncoder();
+
+      if (
+        labels.length > 10 ||
+        labels.some(
+          ([name, value]) =>
+            !name ||
+            utf8.encode(name).length > 16 ||
+            utf8.encode(value).length > 64 ||
+            /\p{Cc}/u.test(name) ||
+            /\p{Cc}/u.test(value),
+        )
+      )
+        throw new Error("Invalid container labels");
+
       starts.push(options);
       container.running = true;
     },
-    interceptAllOutboundHttp: async () => {},
+    inspect: async () => ({ labels: starts.at(-1)?.labels ?? {}, image: "sandbox-image" }),
+    destroy: async () => {
+      container.running = false;
+    },
+    interceptAllOutboundHttp: async (_binding: Fetcher) => {},
     interceptOutboundHttps: async () => {},
     setInactivityTimeout: async () => {},
     snapshotContainer: async () => ({ id: `snapshot-${starts.length}`, size: 1 }),
@@ -358,6 +379,7 @@ function withContainer(
   instance: Sandbox,
   state: DurableObjectState,
   container: ReturnType<typeof fakeContainer>,
+  stubDependencies = true,
 ) {
   const ctx = {
     id: state.id,
@@ -380,9 +402,11 @@ function withContainer(
 
   Object.defineProperty(instance, "ctx", { value: ctx });
   Object.assign(instance, {
-    installDependencies: () => Effect.succeed(undefined),
+    ...(stubDependencies && { installDependencies: () => Effect.succeed(undefined) }),
     files: () => Effect.succeed(fileSystem),
   });
+
+  return fileSystem;
 }
 
 it("waits for an in-progress container snapshot before checkpointing", async () => {
@@ -754,26 +778,218 @@ it("reports a validated restore exactly once after the Sandbox object is evicted
   });
 });
 
-it("says the checkout was recreated when unsaved work is lost before any save exists", async () => {
+it.each(["main", "origin/dolly/test"])(
+  "names the actual checkout source %s when a cold restart discards unsaved work",
+  async (source) => {
+    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+    await runInDurableObject(sandbox, async (instance, state) => {
+      const container = fakeContainer();
+      withContainer(instance, state, container);
+      let checkouts = 0;
+      const noticeDuringCheckout: unknown[] = [];
+      const unsavedDuringCheckout: unknown[] = [];
+
+      Object.assign(instance, {
+        execute: (command: string) =>
+          Effect.promise(async () => {
+            const checkout = command === checkoutScript(config);
+
+            if (checkout && ++checkouts === 2) {
+              noticeDuringCheckout.push(await state.storage.get("workspace:restored"));
+              unsavedDuringCheckout.push(await state.storage.get("workspace:unsaved"));
+            }
+
+            return {
+              stdout: checkout
+                ? `checkout: fresh\ncheckout-source: ${checkouts === 1 || source === config.ref ? "base" : "branch"}\n`
+                : "",
+              stderr: "",
+              exitCode: 0,
+            };
+          }),
+      });
+      await instance.prepare(config);
+      await instance.run("git commit --allow-empty -m unpushed");
+      container.running = false;
+
+      const { restored } = await instance.prepare(config);
+
+      expect(checkouts).toBe(2);
+      expect(noticeDuringCheckout).toEqual([undefined]);
+      expect(unsavedDuringCheckout).toEqual([expect.any(Number)]);
+      expect(await state.storage.get("workspace:unsaved")).toBeUndefined();
+      expect(container.starts).toEqual([expect.objectContaining({ image: "sandbox-image" })]);
+      expect(restored).toContain("WORKSPACE RESTARTED");
+      expect(restored).toContain(`recreated from ${source}.`);
+      expect((await instance.prepare(config)).restored).toBeUndefined();
+    });
+  },
+);
+
+it.each([
+  { scenario: "legacy base ref", source: "base", marker: null },
+  { scenario: "work branch with a colliding base ref", source: "branch", marker: null },
+  { scenario: "resumed setup without a marker", source: null, marker: null },
+  { scenario: "resumed setup with an unknown marker", source: null, marker: "unknown" },
+  { scenario: "resumed default-ref with a matching generation", source: "resume", marker: null },
+  {
+    scenario: "resumed after restart into a different generation",
+    source: "restart",
+    marker: null,
+  },
+  { scenario: "already-running checkout claims freshness", source: "forged", marker: null },
+  {
+    scenario: "checkout changes on a previously verified generation",
+    source: "replace",
+    marker: null,
+  },
+  { scenario: "verified setup during interceptor initialization", source: "rebind", marker: null },
+  {
+    scenario: "resumed setup with a forged marker",
+    source: null,
+    marker: "checkout-source: branch",
+  },
+  {
+    scenario: "reused checkout with a forged marker",
+    source: "reused",
+    marker: "checkout-source: branch",
+  },
+])("isolates dependency-cache access for $scenario", async ({ source, marker }) => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   await runInDurableObject(sandbox, async (instance, state) => {
     const container = fakeContainer();
-    withContainer(instance, state, container);
-    await instance.prepare(config);
-    await instance.run("git commit --allow-empty -m unpushed");
-    container.running = false;
-    const noticeDuringCheckout: unknown[] = [];
-    container.runCommand = async () => {
-      noticeDuringCheckout.push(await state.storage.get("workspace:restored"));
+    const files = withContainer(instance, state, container, false);
 
-      return 0;
+    const resumed =
+      source === null || source === "resume" || source === "restart" || source === "replace";
+
+    const workspace = { ...config, ref: resumed ? "HEAD" : `origin/${config.branch}` };
+    container.running = source !== "base" && source !== "branch" && source !== "rebind";
+    const fingerprint = "a".repeat(64);
+    const url = `http://dependencies.workspace/v1/${fingerprint}`;
+
+    const legacyScope = JSON.stringify({
+      repository: workspace.repository,
+      ref: workspace.ref,
+      networkHosts: workspace.networkHosts,
+    });
+
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(legacyScope));
+
+    const prefix = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+
+    const baseKey = `v1/${prefix}/${fingerprint}.tar.zst`;
+    await env.DEPENDENCY_CACHE.put(baseKey, "base archive");
+    let outbound: Fetcher | undefined;
+    const installStarted = Promise.withResolvers<void>();
+    const releaseInstall = Promise.withResolvers<void>();
+    const accesses: { token: boolean; get: number; put: number }[] = [];
+    container.interceptAllOutboundHttp = async (binding) => {
+      outbound = binding;
     };
 
-    const { restored } = await instance.prepare(config);
+    Object.assign(instance, {
+      execute: (command: string) =>
+        Effect.promise(async () => {
+          const token = /^DOLLY_DEPENDENCY_CACHE_TOKEN=([^ ]+)/.exec(command)?.[1];
 
-    expect(noticeDuringCheckout).toEqual([undefined]);
-    expect(container.starts).toEqual([expect.objectContaining({ image: "sandbox-image" })]);
-    expect(restored).toContain("WORKSPACE RESTARTED");
-    expect(restored).toContain("recreated from main");
+          if (command.endsWith("python3 /usr/local/lib/dolly-setup.py --once") && outbound) {
+            if (source === "rebind") {
+              installStarted.resolve();
+              await releaseInstall.promise;
+            }
+
+            const headers = { "X-Dolly-Dependency-Cache": token ?? "fixture" };
+            const get = await outbound.fetch(url, { headers });
+            await get.body?.cancel();
+
+            const put = await outbound.fetch(url, {
+              method: "PUT",
+              headers: { ...headers, "Content-Length": "7" },
+              body: "archive",
+            });
+
+            accesses.push({ token: Boolean(token), get: get.status, put: put.status });
+          }
+
+          return {
+            stdout:
+              command === checkoutScript(workspace)
+                ? source === "reused"
+                  ? `checkout: reused\n${marker}\n`
+                  : `checkout: fresh\ncheckout-source: ${source === "branch" ? "branch" : "base"}\n`
+                : "",
+            stderr: "",
+            exitCode: source === "replace" && command === restoreProbe ? 1 : 0,
+          };
+        }),
+    });
+
+    if (resumed) {
+      const generation = "fixture-generation";
+
+      await state.storage.put("workspace", workspace);
+      await state.storage.put("workspace:setup", {
+        state: "installing",
+        ...(source && { cacheCheckout: { generation, source: "base" } }),
+      });
+
+      if (source)
+        container.start({
+          image: "sandbox-image",
+          labels: { "checkout-gen": generation },
+        });
+
+      if (source === "restart") {
+        await instance.restart();
+        container.start({ image: "sandbox-image" });
+      }
+
+      if (marker) await files.writeFile("/workspace/checkout-source", marker);
+    }
+
+    await instance.prepare(workspace);
+
+    if (source === "rebind") {
+      try {
+        await installStarted.promise;
+        Object.assign(instance, { initialized: false });
+        await instance.prepare(workspace);
+      } finally {
+        releaseInstall.resolve();
+      }
+    }
+
+    expect(await instance.waitForDependencies()).toMatchObject({ state: "ready" });
+
+    const authorized = {
+      base: { token: true, get: 200, put: 412 },
+      branch: { token: true, get: 404, put: 201 },
+    };
+
+    const denied = { token: false, get: 403, put: 403 };
+
+    const authorizedSource = source === "resume" || source === "rebind" ? "base" : source;
+
+    const expected =
+      authorizedSource === "base" || authorizedSource === "branch"
+        ? authorized[authorizedSource]
+        : denied;
+
+    expect(accesses).toEqual([source === "resume" ? { ...expected, put: 405 } : expected]);
+    expect(await (await env.DEPENDENCY_CACHE.get(baseKey))?.text()).toBe("base archive");
+
+    const setup = await state.storage.get<{
+      cacheCheckout?: { generation: string; source: string };
+    }>("workspace:setup");
+
+    if (authorizedSource === "base" || authorizedSource === "branch")
+      expect(setup?.cacheCheckout).toEqual({
+        generation: (await container.inspect()).labels["checkout-gen"],
+        source: authorizedSource,
+      });
+    else expect(setup?.cacheCheckout).toBeUndefined();
   });
 });

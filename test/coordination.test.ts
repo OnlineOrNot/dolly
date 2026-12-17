@@ -1253,7 +1253,7 @@ it("shares the parent's checkout by default and isolates it on request", async (
   await expect
     .poll(() => briefing(isolated.id))
     .toContain(
-      `You work in your own checkout of octocat/project on branch dolly/session-${isolated.id}, cloned fresh from main`,
+      `You work in your own checkout of octocat/project on branch dolly/session-${isolated.id}, starting from origin/dolly/session-${isolated.id} if it exists, otherwise from main`,
     );
   await expect
     .poll(() => briefing(asked.id))
@@ -1687,6 +1687,9 @@ it("builds spawn_task from the real schema, which offers no worker setting", () 
   }).tools();
 
   expect(tools.map((tool) => tool.name)).toContain("spawn_task");
+  expect(tools.find((tool) => tool.name === "spawn_task")?.description).toContain(
+    "starts from the pushed branch if it exists on origin, otherwise from your base ref",
+  );
 });
 
 it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {
