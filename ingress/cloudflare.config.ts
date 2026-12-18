@@ -3,6 +3,7 @@ import { bindings, defineConfig } from "cf/config";
 export default defineConfig({
   worker: {
     name: "dolly-ingress",
+    domains: ["dolly-ingress.onlineornot.com"],
     entrypoint: "../src/ingress.ts",
     previewUrls: false,
     compatibilityDate: "2026-11-10",
