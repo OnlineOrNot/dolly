@@ -24,6 +24,7 @@ const claudeCode = defineContainer({
 export default defineConfig({
   worker: {
     name: workerName,
+    domains: ["dolly.onlineornot.com"],
     previewUrls: false,
     entrypoint: "./src/worker.ts",
     assets: { runWorkerFirst: true },
