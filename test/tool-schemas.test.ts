@@ -132,6 +132,17 @@ it("sends Claude every tool's arguments as root properties", async () => {
   );
   expect(byName.github?.description).toContain("convert_pull_request_to_draft");
   expect(byName.github?.description).toContain("close_pull_request");
+  expect(byName.github?.description).toContain("list_workflow_runs");
+
+  const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
+  expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
+  expect(waitDescription).toContain(
+    "Branch or tag names only find runs created from 15 minutes before registration onward.",
+  );
+  expect(waitDescription).toContain(
+    "If workflow + ref finds a completed run, its result is checked at once instead of after the first poll interval.",
+  );
+  expect(waitDescription).not.toContain("wakes at once");
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
