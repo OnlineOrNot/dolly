@@ -1,0 +1,48 @@
+name: Sync upstream
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'OnlineOrNot/dolly' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge upstream into main
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/rozenmd/dolly.git refs/heads/main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo 'Upstream main is already merged.'
+            exit 0
+          fi
+
+          before=$(git rev-parse HEAD)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --ff -m 'Merge rozenmd/dolly main' FETCH_HEAD; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [[ -n "$conflicts" ]]; then
+              conflicts=${conflicts//%/%25}
+              echo "::error::Upstream merge conflict in: ${conflicts//$'\n'/, }"
+              git merge --abort
+            fi
+            exit 1
+          fi
+
+          if ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+            echo '::error::Upstream changed files under .github/workflows/. GITHUB_TOKEN cannot push workflow changes. Merge manually or use a PAT or GitHub App token with workflow write access.'
+            exit 1
+          fi
+
+          git push origin HEAD:refs/heads/main
