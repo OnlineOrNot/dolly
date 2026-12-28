@@ -21,8 +21,10 @@ jobs:
       - name: Merge upstream into main
         shell: bash
         run: |
-          git fetch --no-tags https://github.com/rozenmd/dolly.git refs/heads/main
-          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+          set -euo pipefail
+          git -c http.https://github.com/.extraheader= fetch --no-tags https://github.com/rozenmd/dolly.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
             echo 'Upstream main is already merged.'
             exit 0
           fi
@@ -30,7 +32,7 @@ jobs:
           before=$(git rev-parse HEAD)
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ! git merge --ff -m 'Merge rozenmd/dolly main' FETCH_HEAD; then
+          if ! git merge --ff -m 'Merge rozenmd/dolly main' "$upstream"; then
             conflicts=$(git diff --name-only --diff-filter=U)
             if [[ -n "$conflicts" ]]; then
               conflicts=${conflicts//%/%25}
@@ -40,7 +42,8 @@ jobs:
             exit 1
           fi
 
-          if ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+          workflow_commit=$(git log -1 --full-history -m --format=%H "$before..$upstream" -- .github/workflows/)
+          if [[ -n "$workflow_commit" ]] || ! git diff --quiet "$before" HEAD -- .github/workflows/; then
             echo '::error::Upstream changed files under .github/workflows/. GITHUB_TOKEN cannot push workflow changes. Merge manually or use a PAT or GitHub App token with workflow write access.'
             exit 1
           fi
