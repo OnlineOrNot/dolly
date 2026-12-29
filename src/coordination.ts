@@ -24,12 +24,14 @@ import {
 import type { ToolCall } from "@earendil-works/pi-ai";
 import {
   bool,
+  compile,
   int,
   obj,
   oneOf,
   opt,
   str,
   type Schema as JsonSchema,
+  type Static,
 } from "@earendil-works/pi-schema";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
@@ -78,6 +80,28 @@ import {
 } from "./child-report";
 
 export const MAX_SPAWN_DEPTH = 2;
+
+const SESSION_MESSAGE_MAX = 32_768;
+const sessionMessageFits = compile(str({ maxLength: SESSION_MESSAGE_MAX })).check;
+
+const sessionMessageHint =
+  "Send a summary with a path or link the recipient can read, or split it into numbered parts (1/N, 2/N, …), each at most 32,768 characters.";
+
+const SESSION_SEND_PARAMETERS = obj({
+  id: str({ description: "The target session's id." }),
+  message: str({
+    minLength: 1,
+    maxLength: SESSION_MESSAGE_MAX,
+    description: `The message to deliver. ${sessionMessageHint}`,
+  }),
+  delivery_id: opt(
+    str({
+      maxLength: 128,
+      description:
+        "Optional caller-generated correlation id. Omit to receive a generated delivery receipt.",
+    }),
+  ),
+});
 
 const oldestRemote = (children: Readonly<Record<string, Child>>) =>
   Object.values(children)
@@ -2664,28 +2688,28 @@ export class Coordination {
         execute: async ({ taskId }, api, context) =>
           text(await run(this.cancel(api.conversationId, taskId, context), context)),
       }),
-      defineTool({
+      defineTool<object>({
         name: "send_to_session",
         description:
           "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. A wait_for kind=session_turn observes a turn ending, which may be an interim status rather than a callback or a completed task. A report to your own parent gets a server-computed evidence block appended.",
-        parameters: obj({
-          id: str({ description: "The target session's id." }),
-          message: str({
-            minLength: 1,
-            maxLength: 32_768,
-            description: "The message to deliver.",
-          }),
-          delivery_id: opt(
-            str({
-              maxLength: 128,
-              description:
-                "Optional caller-generated correlation id. Omit to receive a generated delivery receipt.",
-            }),
-          ),
-        }),
+        parameters: SESSION_SEND_PARAMETERS,
+        prepareArguments: (args) => {
+          if (
+            Predicate.hasProperty(args, "message") &&
+            Schema.is(Schema.String)(args.message) &&
+            !sessionMessageFits(args.message)
+          )
+            throw new Error(`Message exceeds 32,768 characters. ${sessionMessageHint}`);
+
+          return args;
+        },
         replay: "safe",
         executionMode: "sequential",
-        execute: async ({ id, message, delivery_id }, api, context) => {
+        execute: async (
+          { id, message, delivery_id }: Static<typeof SESSION_SEND_PARAMETERS>,
+          api,
+          context,
+        ) => {
           const deliveryId = delivery_id?.trim() || `tool:${api.taskId}`;
 
           const result = await run(
