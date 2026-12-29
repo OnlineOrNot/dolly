@@ -547,7 +547,7 @@ import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
 import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
-import { resolveAttachments, storeImages, type PromptImage } from "./images";
+import { MissingRequiredImage, resolveAttachments, storeImages, type PromptImage } from "./images";
 import {
   buildSessionRow,
   driftFields,
@@ -11831,20 +11831,35 @@ export class Agent extends DurableObject<Env> {
                 ? await this.prepareUnscopedTaskRequest(id, request.messages, context)
                 : request.messages;
 
-              const resolved = await resolveAttachments(
-                this.env.SCREENSHOTS,
-                repairToolDeclarations(input),
-                { signal: context.abortSignal },
-              ).catch(() => undefined);
+              const repaired = repairToolDeclarations(input);
+              let currentImages: Promise<Set<Message>> | undefined;
+
+              const resolved = await resolveAttachments(this.env.SCREENSHOTS, repaired, {
+                signal: context.abortSignal,
+                isCurrentImage: async (message) => {
+                  currentImages ??= this.currentImageMessages(id, api.taskId, repaired, context);
+
+                  return (await currentImages).has(message);
+                },
+              }).catch((error) => {
+                context.abortSignal?.throwIfAborted();
+
+                if (error instanceof Error && error.name === "AbortError") throw error;
+
+                return {
+                  error:
+                    error instanceof MissingRequiredImage
+                      ? error.source === "toolResult"
+                        ? "A tool screenshot is no longer available. No model request was made. Run the tool again."
+                        : "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it."
+                      : "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+                };
+              });
 
               context.abortSignal?.throwIfAborted();
 
-              if (resolved === undefined)
-                return {
-                  messages: this.instructionRequests.refuse(
-                    "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
-                  ),
-                };
+              if ("error" in resolved)
+                return { messages: this.instructionRequests.refuse(resolved.error) };
 
               return {
                 messages: unscoped
@@ -11852,7 +11867,11 @@ export class Agent extends DurableObject<Env> {
                   : this.instructionRequests.allow(resolved, request.fullPrompt),
               };
             } catch (error) {
-              if (context.abortSignal?.aborted && error === context.abortSignal.reason) throw error;
+              if (
+                (context.abortSignal?.aborted && error === context.abortSignal.reason) ||
+                (error instanceof Error && error.name === "AbortError")
+              )
+                throw error;
 
               const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
 
@@ -22408,6 +22427,88 @@ export class Agent extends DurableObject<Env> {
       chief,
       chief || metadata?.orchestrator ? scopeKeyForAddress(String(target)) : undefined,
     );
+  }
+
+  private async currentImageMessages(
+    id: ConversationId,
+    task: TaskId,
+    messages: readonly Message[],
+    context: Context,
+  ) {
+    const { first, inputs } = await this.harness.commit(async (tx) => {
+      const run = (await tx.doc(LiveDoc, id)).run;
+
+      if (run?.taskId !== task) throw new Error("Attachment run is no longer active");
+
+      const inputs = new Set<EntryId>();
+
+      for (const submissionId of run.inputs) {
+        const submission = await tx.submission(submissionId);
+
+        if (submission?.status !== "placed") throw new Error("Attachment input is unavailable");
+
+        if (submission.type === "input") inputs.add(submission.entry);
+      }
+
+      return { first: run.first, inputs };
+    }, context);
+
+    const current = new Set<Message>();
+    const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+
+    const unseenTools = new Set<Message>(
+      messages.slice(lastAssistant + 1).filter((message) => message.role === "toolResult"),
+    );
+
+    if (first === undefined) for (const message of unseenTools) current.add(message);
+
+    const imageMessages = (items: readonly Message[]) =>
+      items.filter(
+        (message) =>
+          (message.role === "user" || message.role === "toolResult") &&
+          !Predicate.isString(message.content) &&
+          message.content.some((block) => block.type === "image" && block.data.startsWith("r2://")),
+      );
+
+    const requested = imageMessages(messages);
+
+    if (
+      !requested.some((message) =>
+        message.role === "user" ? inputs.size > 0 : first !== undefined && unseenTools.has(message),
+      )
+    )
+      return current;
+    const conversation = await this.harness.conversation(id, context);
+
+    if (conversation === undefined) throw new Error("Attachment conversation is unavailable");
+    const view = await conversation.context(context);
+    const visible = imageMessages(view.messages);
+
+    if (visible.length !== requested.length) throw new Error("Attachment context changed");
+
+    const entries = new Map<Message, EntryId>();
+
+    for (const [index, group] of view.contributions.entries())
+      for (const message of group) entries.set(message, view.entries[index].id);
+
+    for (const [index, message] of visible.entries()) {
+      const input = requested[index];
+
+      if (JSON.stringify(message) !== JSON.stringify(input))
+        throw new Error("Attachment context changed");
+      const entry = entries.get(message);
+
+      if (entry === undefined) throw new Error("Attachment source is unavailable");
+
+      if (
+        message.role === "user"
+          ? inputs.has(entry)
+          : unseenTools.has(input) && (first === undefined || entry >= first)
+      )
+        current.add(input);
+    }
+
+    return current;
   }
 
   private async requestInstructionAudience(id: ConversationId, task: TaskId, context: Context) {
