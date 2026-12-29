@@ -44,7 +44,7 @@ import {
 } from "./workspace";
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
-import { attempt, isMissingRpcMessage } from "./operations";
+import { attempt, isMissingRpcMessage, OperationError } from "./operations";
 import {
   DELIVERY_UNCONFIRMED,
   durableObjectStorageReset,
@@ -591,7 +591,10 @@ type RemotePlan =
   | { state: "fresh"; depth: number; task: string }
   | { state: "refused"; error: string };
 
+type SpawnDiagnostic = { depth?: number };
+
 type RemoteSpawn = {
+  diagnostic?: SpawnDiagnostic;
   remote: RemoteSessions;
   parent: ConversationId;
   conversation: ConversationHandle;
@@ -665,7 +668,32 @@ export type ParentReport = {
   }): Promise<{ ok: true; deliveryId: string; message: string } | { ok: false; error: string }>;
 };
 
+const SUBREQUEST_DEPTH_LIMIT = "Subrequest depth limit exceeded";
+
+const isSubrequestDepthLimit = (message: string) =>
+  message.replace(/^(?:remote exception: )+/, "").split(".", 1)[0] === SUBREQUEST_DEPTH_LIMIT;
+
+function spawnStage(operation: string) {
+  switch (operation) {
+    case "child.remote_create":
+    case "child.create":
+      return "create";
+    case "child.remote_publish":
+      return "publish";
+    case "child.record":
+      return "record";
+    case "children.prune":
+      return "prune";
+    default:
+      return "preflight";
+  }
+}
+
 export type CoordinationDeps = {
+  hosting?: "homed" | "owner-hosted";
+
+  spawnInvocation?: () => "alarm" | "direct";
+
   depth?: (id: ConversationId) => Promise<number | undefined>;
 
   worker?: (id: ConversationId) => Promise<boolean | undefined>;
@@ -1109,6 +1137,7 @@ export class Coordination {
     input: SpawnInput,
     context = BACKGROUND_CONTEXT,
     owner: OwnerSpawn = {},
+    diagnostic?: SpawnDiagnostic,
   ) {
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
@@ -1225,16 +1254,29 @@ export class Coordination {
 
       const resolved = yield* Effect.tryPromise(() => resolve(requested, context)).pipe(
         Effect.map((name) => ({ name })),
-        Effect.catch((error) =>
-          Effect.succeed({ error: error instanceof Error ? error.message : String(error) }),
-        ),
+        Effect.catch((error) => {
+          const cause: unknown = error.cause;
+          const message = cause instanceof Error ? cause.message : cause;
+
+          if (
+            diagnostic !== undefined &&
+            Predicate.isString(message) &&
+            isSubrequestDepthLimit(message)
+          )
+            return Effect.fail(
+              new OperationError({ operation: "parent.repository", message, details: null }),
+            );
+
+          return Effect.succeed({ error: error instanceof Error ? error.message : String(error) });
+        }),
       );
 
-      if ("error" in resolved)
+      if ("error" in resolved) {
         return {
           ok: false,
           error: `Could not use ${requested}: ${resolved.error}`,
         } satisfies SpawnResult;
+      }
 
       repository = resolved.name;
     }
@@ -1268,6 +1310,7 @@ export class Coordination {
 
     if (hosted && remote !== undefined)
       return yield* this.spawnRemotely({
+        diagnostic,
         remote,
         parent,
         conversation,
@@ -1319,6 +1362,8 @@ export class Coordination {
         }
 
         const depth = await depthOf(tx, parent);
+
+        if (diagnostic !== undefined) diagnostic.depth = depth;
 
         if (depth >= MAX_SPAWN_DEPTH) return { ok: false, error: depthRefusal(depth) };
 
@@ -1423,6 +1468,7 @@ export class Coordination {
     params: RemoteSpawn,
   ) {
     const {
+      diagnostic,
       remote,
       parent,
       conversation,
@@ -1456,6 +1502,8 @@ export class Coordination {
       this.deps.depth ? await this.deps.depth(parent) : undefined,
     );
 
+    if (diagnostic !== undefined && recordedDepth !== undefined) diagnostic.depth = recordedDepth;
+
     const planned = yield* attempt("child.plan", () =>
       conversation.commit(async (tx): Promise<RemotePlan> => {
         const state = await tx.doc(Children, parent);
@@ -1468,6 +1516,8 @@ export class Coordination {
             : { state: "refused", error: "requestId already used with different content or model" };
 
         const depth = recordedDepth ?? (await depthOf(tx, parent));
+
+        if (diagnostic !== undefined) diagnostic.depth = depth;
 
         return depth >= MAX_SPAWN_DEPTH
           ? { state: "refused", error: depthRefusal(depth) }
@@ -2463,6 +2513,39 @@ export class Coordination {
     }
   };
 
+  private diagnosticSpawnDepth(caller: ConversationId, context: Context) {
+    return attempt(
+      "parent.diagnostic_depth",
+      async () =>
+        (await this.deps.depth?.(caller)) ??
+        (await this.harness.commit((tx) => depthOf(tx, caller), context)),
+    ).pipe(
+      Effect.timeout("250 millis"),
+      Effect.orElseSucceed(() => undefined),
+    );
+  }
+
+  private spawnToolError(error: OperationError, depth: number | "unknown") {
+    const { operation } = error;
+    const stage = spawnStage(operation);
+    const hosting = this.deps.hosting ?? "owner-hosted";
+    const invocation = this.deps.spawnInvocation?.();
+
+    const event = "spawn_task_subrequest_depth";
+    console.warn(event, { event, stage, operation, depth, hosting, invocation });
+
+    const guidance =
+      stage === "preflight"
+        ? "If the child is absent, re-issue that one spawn alone in a later step."
+        : "A missing entry does not prove the child did not start. Do not re-issue the spawn based only on its absence.";
+
+    return new OperationError({
+      operation,
+      details: error.details,
+      message: `${SUBREQUEST_DEPTH_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance}`,
+    });
+  }
+
   tools(): ToolRegistration[] {
     const text = (value: string): ToolExecutionResult => ({
       output: [{ type: "text", text: value }],
@@ -2474,12 +2557,14 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task. A spawn can fail with the platform subrequest depth limit; check list_children first, then re-issue the spawn alone in a later step only if it failed in preflight and the child is absent.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
         executionMode: "sequential",
         execute: async (input, api, context) => {
+          const diagnostic: SpawnDiagnostic = {};
+
           const result = await run(
             this.spawn(
               api.conversationId,
@@ -2494,6 +2579,21 @@ export class Coordination {
                 requestId: `tool:${api.taskId}`,
               },
               context,
+              {},
+              diagnostic,
+            ).pipe(
+              Effect.catchTag("OperationError", (error) => {
+                if (!isSubrequestDepthLimit(error.message)) return Effect.fail(error);
+
+                if (diagnostic.depth !== undefined)
+                  return Effect.fail(this.spawnToolError(error, diagnostic.depth));
+
+                return this.diagnosticSpawnDepth(api.conversationId, context).pipe(
+                  Effect.flatMap((depth) =>
+                    Effect.fail(this.spawnToolError(error, depth ?? "unknown")),
+                  ),
+                );
+              }),
             ),
             context,
           );
