@@ -138,6 +138,13 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.github?.description).toContain("close_pull_request");
   expect(byName.github?.description).toContain("list_workflow_runs");
 
+  expect(byName.preview?.description).toContain(
+    "Script-set Secure cookies are dropped on the preview's HTTP origin; set them with Set-Cookie or use a plain dev cookie.",
+  );
+  expect(byName.shell?.description).toContain(
+    "connect to ws://browser.workspace/devtools/browser?port=PORT and browse http://sandbox.workspace (no port in the URL)",
+  );
+
   const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
   expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
   expect(waitDescription).toContain(
