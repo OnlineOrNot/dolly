@@ -6,7 +6,7 @@ import {
   taskAssignment,
 } from "./task-state";
 import { ASK_OWNER_TOOL_NAME } from "./attention";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
   configure,
@@ -33,6 +33,7 @@ import {
 } from "@earendil-works/pi-schema";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   ConversationWorkspace,
@@ -43,7 +44,13 @@ import {
 } from "./workspace";
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
-import { attempt } from "./operations";
+import { attempt, isMissingRpcMessage } from "./operations";
+import {
+  DELIVERY_UNCONFIRMED,
+  durableObjectStorageReset,
+  deliveryAttempt,
+  retryDeliveryRpc,
+} from "./delivery-retry";
 import { redact } from "./diagnostics";
 import {
   REMOTE_CHILD_PLACEHOLDER,
@@ -59,6 +66,8 @@ import {
 } from "./child-report-message";
 import {
   buildChildSessionPrompt,
+  REPORT_EVIDENCE_ENTRIES,
+  REPORT_EVIDENCE_MS,
   evidenceFromTranscript,
   formatHandoffEvidence,
   lastReply,
@@ -83,7 +92,30 @@ const crowdedChildren = (children: Readonly<Record<string, Child>>) =>
 
 export const CHILDREN_LISTED = 50;
 
+type ParentLookup = { checked: boolean; value?: string };
+
 const REMOTE_STATUS_LOOKUPS = 10;
+
+async function currentModel(harness: Harness, id: ConversationId): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      harness
+        .conversation(id, BACKGROUND_CONTEXT)
+        .then(
+          async (conversation) => (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
+        ),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 3_000);
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export const REMOTE_STOP_LOOKUPS = 10;
 
@@ -237,6 +269,7 @@ const DELIVERY = "app.child-delivery";
 export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
   spawned?: boolean;
   ownerChiefSpawn?: true;
+  followsParentSettings?: boolean;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
@@ -594,6 +627,35 @@ export type WorkerSettings = {
   error?: string;
 };
 
+export function resolveWorkerSettings(
+  worker: WorkerSettings,
+  agent: { model?: { modelId: string }; thinkingLevel?: string },
+  own: Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback"> | undefined,
+  ownerModel?: string,
+) {
+  const model = Schema.decodeUnknownSync(SessionModel)(
+    ownerModel ?? worker.model ?? agent.model?.modelId,
+  );
+
+  const onFallback = ownerModel === undefined && worker.startedOn !== undefined;
+  const effort = worker.thinkingLevel ?? own?.thinkingLevel;
+
+  const thinkingLevel = onFallback
+    ? fallbackEffort(model, worker.fallback?.thinkingLevel)
+    : effort === undefined
+      ? undefined
+      : normalizeEffort(model, effort);
+
+  return {
+    model,
+    thinkingLevel,
+    speed: worker.speed ?? own?.speed,
+    autoFallback: worker.autoFallback ?? own?.autoFallback,
+    onFallback,
+    effort,
+  };
+}
+
 export type ParentReport = {
   to: string;
 
@@ -630,6 +692,7 @@ export type CoordinationDeps = {
 
     requestId: string;
     content: string;
+    resumeTask?: string;
     whenBusy?: "steer" | "followUp";
     automated?: true;
   }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
@@ -652,6 +715,8 @@ export type CoordinationDeps = {
   title?: (id: ConversationId) => Promise<string | undefined>;
 
   childrenAskOwner?: (id: ConversationId) => Promise<boolean>;
+
+  prepareResume?: (id: ConversationId) => Promise<void>;
 
   workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
 
@@ -851,11 +916,21 @@ export class Coordination {
     ),
   );
 
-  private async hostedChild(caller: ConversationId, id: string, context: Context) {
+  private async hostedChild(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+    knownParent?: ParentLookup,
+  ) {
     const remoteParentOf = this.deps.remoteParentOf;
 
     if (remoteParentOf) {
       const parent = await remoteParentOf(id);
+
+      if (knownParent) {
+        knownParent.checked = true;
+        knownParent.value = parent;
+      }
 
       if (parent === undefined) return undefined;
 
@@ -871,7 +946,12 @@ export class Coordination {
     );
   }
 
-  private async reach(caller: ConversationId, id: string, context: Context): Promise<Reached> {
+  private async reach(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+    knownParent?: ParentLookup,
+  ): Promise<Reached> {
     const index = await this.harness.snapshot(SessionIndex, context);
 
     const indexed = (key: string) =>
@@ -881,7 +961,7 @@ export class Coordination {
     const target = indexed(id) ?? (alias === undefined ? undefined : indexed(String(alias)));
 
     if (target === undefined) {
-      const hosted = await this.hostedChild(caller, id, context);
+      const hosted = await this.hostedChild(caller, id, context, knownParent);
 
       if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
 
@@ -938,6 +1018,8 @@ export class Coordination {
     input: { id: string; message: string; deliveryId: string },
     target: string,
     relation: "Your parent session" | "Session",
+    resumeTask: string | undefined,
+    signal: AbortSignal,
   ): Promise<
     { ok: true; deliveryId: string; status: "sent"; message: string } | { ok: false; error: string }
   > {
@@ -951,13 +1033,18 @@ export class Coordination {
 
     const from = this.deps.address ? await this.deps.address(caller) : String(caller);
 
-    const delivered = await remote.deliver(target, {
-      requestId:
-        relation === "Your parent session"
-          ? `session-message:${input.deliveryId}`
-          : `session-message:from:${from}:${input.deliveryId}`,
-      content: sessionNoticeMessage({ from, relation, message: input.message }),
-    });
+    const delivered = await remote.deliver(
+      target,
+      {
+        requestId:
+          relation === "Your parent session"
+            ? `session-message:${input.deliveryId}`
+            : `session-message:from:${from}:${input.deliveryId}`,
+        content: sessionNoticeMessage({ from, relation, message: input.message }),
+        ...(resumeTask !== undefined && { resumeTask }),
+      },
+      signal,
+    );
 
     if (delivered.ok)
       return {
@@ -1073,27 +1160,18 @@ export class Coordination {
           }
         : undefined;
 
-    const model = yield* Schema.decodeUnknownEffect(SessionModel)(
-      owner.model ?? worker.model ?? agent.model?.modelId,
-    ).pipe(Effect.orDie);
-
-    const onFallback = owner.model === undefined && worker.startedOn !== undefined;
-
-    const effort = worker.thinkingLevel ?? own?.thinkingLevel;
-
-    const thinkingLevel = onFallback
-      ? fallbackEffort(model, worker.fallback?.thinkingLevel)
-      : effort === undefined
-        ? undefined
-        : normalizeEffort(model, effort);
-
-    const speed = worker.speed ?? own?.speed;
-    const autoFallback = worker.autoFallback ?? own?.autoFallback;
+    const { model, thinkingLevel, speed, autoFallback, onFallback, effort } = resolveWorkerSettings(
+      worker,
+      agent,
+      own,
+      owner.model,
+    );
 
     const start: ChildStart = {
       ...(speed !== undefined && { speed }),
       ...(autoFallback !== undefined && { autoFallback }),
       spawned: true,
+      followsParentSettings: owner.model === undefined,
       // SAFETY: a saved fallback effort is kept as the owner saved it; fallbackEffort checks it against the model when the fallback runs.
       ...(worker.fallback && {
         fallbackTarget: {
@@ -1541,8 +1619,11 @@ export class Coordination {
     const report = this.deps.report?.();
 
     if (report !== undefined && input.id.trim() === report.to) {
-      const sent = yield* attempt("parent.report", () =>
-        report.send({ message: input.message, deliveryId: input.deliveryId }),
+      const sent = yield* attempt("parent.report", (signal) =>
+        retryDeliveryRpc(
+          () => report.send({ message: input.message, deliveryId: input.deliveryId }),
+          signal,
+        ),
       );
 
       return sent.ok
@@ -1555,17 +1636,40 @@ export class Coordination {
         : { ok: false as const, error: sent.error };
     }
 
-    const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
+    const knownParent: ParentLookup = { checked: false };
+
+    const reached = yield* attempt("session.reach", () =>
+      this.reach(caller, input.id, context, knownParent),
+    );
 
     if (!reached.ok) {
       const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
-      if (homed !== undefined)
-        return yield* attempt("session.homed_deliver", () =>
-          this.deliverToObject(caller, input, homed, "Session"),
+      if (homed !== undefined) {
+        const callerName = this.deps.address
+          ? yield* Effect.promise(() => Promise.resolve(this.deps.address!(caller)))
+          : String(caller);
+
+        const parent =
+          knownParent.checked && homed === input.id
+            ? knownParent.value
+            : yield* Effect.promise(
+                () => this.deps.remoteParentOf?.(homed) ?? Promise.resolve(undefined),
+              );
+
+        const task =
+          parent === callerName
+            ? yield* attempt("sender.task", () =>
+                this.harness.commit((tx) => activeTask(tx, caller), context),
+              ).pipe(Effect.catch(() => Effect.succeed(undefined)))
+            : undefined;
+
+        return yield* attempt("session.homed_deliver", (signal) =>
+          this.deliverToObject(caller, input, homed, "Session", task, signal),
         ).pipe(
           Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
         );
+      }
 
       const deliverFrom = this.deps.deliverFrom;
 
@@ -1581,15 +1685,33 @@ export class Coordination {
         Promise.resolve(this.deps.address ? this.deps.address(caller) : String(caller)),
       );
 
-      const delivered = yield* attempt("session.deliver_from", () =>
-        deliverFrom({
-          to: input.id,
+      const resumeTask = yield* attempt("sender.task", () =>
+        this.harness.commit((tx) => activeTask(tx, caller), context),
+      ).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
-          requestId: `session-message:from:${from}:${input.deliveryId}`,
-          content: sessionNoticeMessage({ from, relation: "Session", message: input.message }),
-          whenBusy: "steer",
-        }),
-      ).pipe(Effect.catch(() => Effect.succeed({ ok: false as const, error: reached.error })));
+      const delivered = yield* attempt("session.deliver_from", (signal) =>
+        retryDeliveryRpc(
+          () =>
+            deliverFrom({
+              to: input.id,
+              resumeTask,
+
+              requestId: `session-message:from:${from}:${input.deliveryId}`,
+              content: sessionNoticeMessage({ from, relation: "Session", message: input.message }),
+              whenBusy: "steer",
+            }),
+          signal,
+        ),
+      ).pipe(
+        Effect.catch(({ message }) =>
+          Effect.succeed({
+            ok: false as const,
+            error: isMissingRpcMessage(message, "deliverFrom")
+              ? reached.error
+              : DELIVERY_UNCONFIRMED,
+          }),
+        ),
+      );
 
       if (!delivered.ok) return delivered;
 
@@ -1606,10 +1728,17 @@ export class Coordination {
       };
     }
 
-    if (reached.remote !== undefined)
-      return yield* attempt("target.remote_deliver", () =>
-        this.deliverToObject(caller, input, reached.remote, "Your parent session"),
+    if (reached.remote !== undefined) {
+      const task = reached.child
+        ? yield* attempt("sender.task", () =>
+            this.harness.commit((tx) => activeTask(tx, caller), context),
+          ).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        : undefined;
+
+      return yield* attempt("target.remote_deliver", (signal) =>
+        this.deliverToObject(caller, input, reached.remote, "Your parent session", task, signal),
       );
+    }
 
     const target = reached.target;
 
@@ -1618,6 +1747,9 @@ export class Coordination {
     );
 
     if (!conversation) return { ok: false as const, error: `No session with id \`${input.id}\`.` };
+
+    if (this.deps.prepareResume)
+      yield* attempt("target.prepare", () => this.deps.prepareResume!(target));
 
     const unavailable = this.deps.modelUnavailable;
 
@@ -1636,7 +1768,7 @@ export class Coordination {
       ? workerReportMessage({
           child: String(caller),
           message: input.message,
-          evidence: formatHandoffEvidence(yield* this.evidence(caller, "running", context)),
+          evidence: yield* this.reportEvidence(caller, context),
         })
       : sessionNoticeMessage({
           from: String(caller),
@@ -1650,7 +1782,13 @@ export class Coordination {
       ? yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context))
       : [target];
 
-    const status = yield* attempt("target.deliver", () =>
+    const resumeTask = reached.child
+      ? yield* attempt("sender.task", () =>
+          this.harness.commit((tx) => activeTask(tx, caller), context),
+        ).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      : undefined;
+
+    const status = yield* deliveryAttempt("target.deliver", () =>
       conversation.commit(async (tx) => {
         const busy = await workingIn(tx, subtree);
 
@@ -1665,6 +1803,7 @@ export class Coordination {
           : undefined;
 
         const delivery = await deliverTaskInput(tx, conversation, {
+          resumeTask,
           kind: reached.parent ? "child" : "message",
           sourceId: reached.parent ? String(caller) : undefined,
           outcome: "reported",
@@ -1680,7 +1819,13 @@ export class Coordination {
 
         return delivery.receipt ?? (busy ? "steered" : "started");
       }, context),
+    ).pipe(
+      Effect.catch((error) =>
+        durableObjectStorageReset(error) ? Effect.succeed(undefined) : Effect.fail(error),
+      ),
     );
+
+    if (status === undefined) return { ok: false as const, error: DELIVERY_UNCONFIRMED };
 
     return {
       ok: true as const,
@@ -1690,18 +1835,30 @@ export class Coordination {
     };
   });
 
+  private reportEvidence(id: ConversationId, context: Context) {
+    return this.evidence(id, "running", context, REPORT_EVIDENCE_ENTRIES).pipe(
+      Effect.map(formatHandoffEvidence),
+      Effect.timeoutOption(REPORT_EVIDENCE_MS),
+      Effect.map(Option.getOrElse(() => "")),
+      Effect.catch(() => Effect.succeed("")),
+    );
+  }
+
   evidence = Effect.fn("Coordination.evidence")(function* (
     this: Coordination,
     id: ConversationId,
     state: EvidenceState | undefined,
     context = BACKGROUND_CONTEXT,
+    limit = EVIDENCE_SCAN_ENTRIES,
   ) {
-    const [entries, workspace] = yield* attempt("session.evidence", () =>
-      Promise.all([
-        readTranscript(this.harness, id, EVIDENCE_SCAN_ENTRIES, context),
-        this.harness.snapshot(ConversationWorkspace, id, context),
-      ]),
-    );
+    const [entries, workspace] = yield* attempt("session.evidence", (signal) => {
+      const readContext = withAbortSignal(signal, context);
+
+      return Promise.all([
+        readTranscript(this.harness, id, limit, readContext),
+        this.harness.snapshot(ConversationWorkspace, id, readContext),
+      ]);
+    });
 
     const facts = evidenceFromTranscript(entries);
 
@@ -1762,7 +1919,7 @@ export class Coordination {
     const remote = this.deps.remote;
 
     const remoteStates = yield* Effect.promise(async () => {
-      const found = new Map<string, "running" | "idle" | "unknown">();
+      const found = new Map<string, RemoteStatus>();
       const asked = shown.filter(isRemote).slice(0, REMOTE_STATUS_LOOKUPS);
 
       await Promise.all(
@@ -1770,12 +1927,13 @@ export class Coordination {
           if (!remote) return;
 
           try {
-            const status = await remote.status(refOf(child), 1, { stateOnly: true });
+            const status = await remote.status(refOf(child), 1, {
+              stateOnly: true,
+              includeModel: true,
+            });
 
-            found.set(refOf(child), status.state === "running" ? "running" : "idle");
-          } catch {
-            found.set(refOf(child), "unknown");
-          }
+            found.set(refOf(child), status);
+          } catch {}
         }),
       );
 
@@ -1783,7 +1941,11 @@ export class Coordination {
     });
 
     const stateOf = (child: Child): "running" | "idle" | "unknown" => {
-      if (isRemote(child)) return remoteStates.get(refOf(child)) ?? "unknown";
+      if (isRemote(child)) {
+        const status = remoteStates.get(refOf(child));
+
+        return status === undefined ? "unknown" : status.state === "running" ? "running" : "idle";
+      }
 
       return working.has(refOf(child)) ? "running" : "idle";
     };
@@ -1791,7 +1953,11 @@ export class Coordination {
     const current = yield* attempt("children.models", () =>
       Promise.all(
         shown.map(async (child) => {
-          if (!isLocal(child)) return child.model;
+          if (!isLocal(child))
+            return (
+              remoteStates.get(refOf(child))?.model ||
+              `${child.model} (spawn model; current unknown)`
+            );
 
           const conversation = await this.harness.conversation(child.id, BACKGROUND_CONTEXT);
           const agent = conversation && (await conversation.agent(BACKGROUND_CONTEXT));
@@ -1856,7 +2022,9 @@ export class Coordination {
           error: `\`${id}\` runs in its own session object, which this object cannot read.`,
         };
 
-      const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
+      const status = yield* attempt("session.remote_status", () =>
+        remote.status(target, lines, { includeModel: reached.child !== undefined }),
+      );
 
       return yield* attempt("session.status_text", () =>
         this.remoteStatusText(target, status, reached.child),
@@ -1919,7 +2087,7 @@ export class Coordination {
     const meta = [
       status.state,
       ...(child?.mode ? [child.mode] : []),
-      ...(child ? [child.model] : []),
+      ...(child ? [status.model ?? `${child.model} (spawn model; current unknown)`] : []),
       ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
     ];
 
@@ -1944,14 +2112,19 @@ export class Coordination {
     id: ConversationId,
     publicId: string,
     lines: number,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ) {
     const working = yield* attempt("session.hosted_working", () =>
       this.subtreeWorking(id, BACKGROUND_CONTEXT),
     );
 
+    const model = options.includeModel
+      ? yield* Effect.promise(() => currentModel(this.harness, id))
+      : undefined;
+
     if (options.stateOnly === true)
       return {
+        ...(model && { model }),
         state: working ? ("running" as const) : ("idle" as const),
         tail: [],
       } satisfies RemoteStatus;
@@ -2012,6 +2185,7 @@ export class Coordination {
     return {
       state,
       ...(named.length > 0 && { title: named }),
+      ...(model && { model }),
       ...(stopped !== undefined && { stopped }),
       ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
 
@@ -2160,7 +2334,7 @@ export class Coordination {
     });
   }
 
-  notifyParentOfFailedRun = async (child: ConversationId, error: string) => {
+  notifyParentOfFailedRun = async (child: ConversationId, error: string, resumeTask?: string) => {
     try {
       const parent = await this.harness.commit((tx) => parentOf(tx, child), BACKGROUND_CONTEXT);
 
@@ -2185,6 +2359,8 @@ export class Coordination {
 
       if (!conversation) return "no-parent";
 
+      await this.deps.prepareResume?.(parent);
+
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, parent), child);
 
@@ -2193,6 +2369,7 @@ export class Coordination {
           sourceId: String(child),
           outcome: "failed",
           task:
+            resumeTask ??
             current?.task ??
             (await assignedTask(tx, parent, "child", String(child))) ??
             INITIAL_TASK,
@@ -2221,6 +2398,7 @@ export class Coordination {
 
     runKey: string;
     error: string;
+    resumeTask?: string;
 
     evidence?: string;
     now: number;
@@ -2249,6 +2427,8 @@ export class Coordination {
 
       if (!conversation) return "no-parent";
 
+      await this.deps.prepareResume?.(input.parent);
+
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, input.parent), input.child);
 
@@ -2257,6 +2437,7 @@ export class Coordination {
           sourceId: input.child,
           outcome: "failed",
           task:
+            input.resumeTask ??
             current?.task ??
             (await assignedTask(tx, input.parent, "child", input.child)) ??
             INITIAL_TASK,
@@ -2405,14 +2586,20 @@ export class Coordination {
         replay: "safe",
         executionMode: "sequential",
         execute: async ({ id, message, delivery_id }, api, context) => {
+          const deliveryId = delivery_id?.trim() || `tool:${api.taskId}`;
+
           const result = await run(
-            this.send(
-              api.conversationId,
-              { id, message, deliveryId: delivery_id?.trim() || `tool:${api.taskId}` },
-              context,
-            ),
+            this.send(api.conversationId, { id, message, deliveryId }, context),
             context,
           );
+
+          if (!result.ok && result.error === DELIVERY_UNCONFIRMED)
+            return {
+              ...text(
+                `Delivery is UNKNOWN for \`${deliveryId}\`: it may or may not have been recorded. Resending with the same delivery_id is safe and will not duplicate the delivery.`,
+              ),
+              isError: true,
+            };
 
           return text(
             result.ok

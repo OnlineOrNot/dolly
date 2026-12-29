@@ -120,6 +120,10 @@ it("sends Claude every tool's arguments as root properties", async () => {
     "commit requires message (at most 1,000 characters",
   );
 
+  expect(byName.workspace?.description).toContain("git fetch origin refs/pull/<N>/head");
+  expect(byName.workspace?.description).toContain("git worktree add --detach <path> <sha>");
+  expect(byName.workspace?.description).toContain("never symlink or copy node_modules");
+
   for (const tool of [byName.github, byName.workspace]) {
     expect(tool?.description).toContain(PUBLIC_WRITE_RULE);
     expect(tool?.description).toContain("names_private_repository");
@@ -132,6 +136,24 @@ it("sends Claude every tool's arguments as root properties", async () => {
   );
   expect(byName.github?.description).toContain("convert_pull_request_to_draft");
   expect(byName.github?.description).toContain("close_pull_request");
+  expect(byName.github?.description).toContain("list_workflow_runs");
+
+  expect(byName.preview?.description).toContain(
+    "Script-set Secure cookies are dropped on the preview's HTTP origin; set them with Set-Cookie or use a plain dev cookie.",
+  );
+  expect(byName.shell?.description).toContain(
+    "connect to ws://browser.workspace/devtools/browser?port=PORT and browse http://sandbox.workspace (no port in the URL)",
+  );
+
+  const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
+  expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
+  expect(waitDescription).toContain(
+    "Branch or tag names only find runs created from 15 minutes before registration onward.",
+  );
+  expect(waitDescription).toContain(
+    "If workflow + ref finds a completed run, its result is checked at once instead of after the first poll interval.",
+  );
+  expect(waitDescription).not.toContain("wakes at once");
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
@@ -163,6 +185,25 @@ it("sends Claude every tool's arguments as root properties", async () => {
     },
   });
 
+  expect(byName.connections?.input_schema).toMatchObject({
+    required: ["action"],
+    properties: {
+      action: { enum: expect.arrayContaining(["list", "add", "propose"]) },
+      name: expect.anything(),
+      url: expect.anything(),
+    },
+  });
+  expect(byName.connections?.input_schema.properties).toHaveProperty(
+    "action.enum",
+    expect.not.arrayContaining(["apply"]),
+  );
+  expect(byName.connections?.input_schema.properties).toHaveProperty(
+    "action.enum",
+    expect.not.arrayContaining(["dismiss"]),
+  );
+  expect(byName.connections?.description).toMatch(/\bpropose\b/i);
+  expect(byName.connections?.description).toMatch(/\bApply\b/);
+
   const nonFinite = (requests[0]?.tools ?? []).filter((tool) =>
     JSON.stringify(tool.input_schema).includes('"NaN"'),
   );
@@ -177,7 +218,31 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.dolly?.input_schema).toMatchObject({
     required: ["action"],
     properties: {
-      action: { enum: ["usage", "list_sessions", "read_session", "search_sessions"] },
+      action: { enum: ["usage", "list_sessions", "read_session", "search_sessions", "scope"] },
+      scope: {
+        anyOf: expect.arrayContaining([
+          expect.objectContaining({
+            properties: {
+              operation: { enum: ["read"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
+            },
+            required: ["operation"],
+          }),
+          expect.objectContaining({
+            properties: {
+              operation: { enum: ["update"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
+              mode: { enum: ["replace", "append"], type: "string" },
+              text: { type: "string" },
+            },
+            required: ["operation", "mode", "text"],
+          }),
+        ]),
+      },
       refresh: expect.anything(),
       query: expect.anything(),
       session: expect.anything(),

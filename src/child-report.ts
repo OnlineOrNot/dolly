@@ -5,6 +5,9 @@ import { WAIT_WORKFLOW_DEFAULT } from "./orchestrator";
 
 type PiMessage = NonNullable<EntryRecord["model"]>[number];
 
+export const REPORT_EVIDENCE_ENTRIES = 200;
+export const REPORT_EVIDENCE_MS = 250;
+
 const CallArgs = Schema.Struct({
   command: Schema.optional(Schema.String),
   path: Schema.optional(Schema.String),
@@ -171,7 +174,12 @@ export function evidenceFromTranscript(
     if (tool === "shell" && call?.args.command) {
       const head = commandHead(mask(call.args.command));
 
-      if (head && !commands.includes(head)) commands.push(head);
+      if (head) {
+        const previous = commands.indexOf(head);
+
+        if (previous !== -1) commands.splice(previous, 1);
+        commands.push(head);
+      }
     }
 
     const outcome =
@@ -288,7 +296,10 @@ export function formatHandoffEvidence(evidence: HandoffEvidence, options: { titl
   }
 
   if (evidence.commands.length) {
-    lines.push(`commands run: ${evidence.commands.slice(0, MAX_COMMANDS).join(", ")}`);
+    const omitted = Math.max(0, evidence.commands.length - MAX_COMMANDS);
+    lines.push(
+      `commands run: ${evidence.commands.slice(-MAX_COMMANDS).join(", ")}${omitted ? ` (${omitted} more)` : ""}`,
+    );
     lines.push(
       "(a shell command that exited non-zero is listed under failures; treat 'commands run' as executed, not as passed.)",
     );

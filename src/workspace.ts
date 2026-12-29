@@ -9,7 +9,8 @@ export const WorkspaceInput = Schema.Struct({
     Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(200),
-      Schema.isPattern(/^[^\p{Cc}]+$/u),
+      // oxlint-disable-next-line no-control-regex -- Reject control characters in a portable pattern.
+      Schema.isPattern(/^[^\x00-\x1f\x7f-\x9f]+$/u),
     ),
   ),
   networkHosts: Schema.optional(
@@ -129,9 +130,14 @@ export function selectRepository(
     (item) => item?.repository.toLowerCase() === input.repository.toLowerCase(),
   );
 
-  if (existing && input.ref && existing.ref !== input.ref)
+  if (existing && input.ref && input.ref !== existing.ref && input.ref !== existing.branch)
     throw new Error(
-      "This repository already has a checkout at another ref; switch without a ref to preserve its changes",
+      `Configured base ref: ${JSON.stringify(existing.ref)}${existing.branch ? ` (configured working branch: ${JSON.stringify(existing.branch)})` : ""}. ` +
+        "Call checkout/attach without ref or with either configured name to reuse the checkout, not switch, resolve or verify HEAD or refresh a remote branch; run git rev-parse HEAD. " +
+        "To read another commit, git fetch origin <full sha> or git fetch origin refs/pull/<N>/head, " +
+        "pin the SHA with git rev-parse 'FETCH_HEAD^{commit}', then use git show <sha>:<path> or git diff <base sha>...<sha> if a merge base is available. " +
+        "To test trusted code, use git worktree add --detach <path> <sha> with a fresh sibling path outside the checkout. " +
+        "Install dependencies there from scratch; never symlink or copy node_modules. Remove it with git worktree remove <path>.",
     );
 
   if (!existing) {
@@ -172,6 +178,7 @@ export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
   "list_pull_request_comments",
   "list_pull_request_images",
   "read_pull_request_checks",
+  "list_workflow_runs",
   "list_workflow_jobs",
   "read_job_log",
   "create_review",

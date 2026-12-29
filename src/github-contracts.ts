@@ -24,8 +24,15 @@ const Branch = BranchName;
 const Path = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(512),
-  Schema.isPattern(/^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\p{Cc}\\]+$/u),
+  Schema.isPattern(
+    // oxlint-disable-next-line no-control-regex -- Reject control characters in a portable pattern.
+    /^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\x00-\x1f\x7f-\x9f\\]+$/u,
+  ),
 );
+
+const WellFormed = Schema.makeFilter((value: string) => value.isWellFormed(), {
+  message: "Expected well-formed text",
+});
 
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 
@@ -200,6 +207,25 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
+      action: Schema.Literal("list_workflow_runs"),
+      repository: Repository,
+      workflow: Schema.optional(
+        Schema.Union([
+          ActionsId,
+          Path.check(
+            Schema.isMaxLength(255),
+            Schema.isPattern(/^(?:[1-9][0-9]{0,18}|[^/]+\.ya?ml)$/),
+            WellFormed,
+          ),
+        ]),
+      ),
+      branch: Schema.optional(BranchName),
+      head_sha: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-fA-F0-9]{40}$/))),
+      event: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]{0,63}$/))),
+      page: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+      per_page: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 25 }))),
+    }),
+    Schema.Struct({
       action: Schema.Literal("list_workflow_jobs"),
       repository: Repository,
       run_id: ActionsId,
@@ -250,6 +276,12 @@ export const GitHubResult = Schema.Union([
     nextOffset: Schema.optional(Schema.Number),
     note: Schema.optional(Schema.String),
   }),
+  Schema.Struct({
+    kind: Schema.Literal("symlink"),
+    path: Schema.String,
+    target: Schema.String,
+    truncated: Schema.optional(Schema.Boolean),
+  }),
   Schema.Struct({ kind: Schema.Literal("branch"), name: Schema.String, sha: Sha }),
   Schema.Struct({ kind: Schema.Literal("commit"), sha: Sha }),
   Schema.Struct({
@@ -268,6 +300,7 @@ export const GitHubResult = Schema.Union([
       "pull_request_files",
       "pull_request_comments",
       "pull_request_checks",
+      "workflow_runs",
       "workflow_jobs",
       "job_log",
       "review",

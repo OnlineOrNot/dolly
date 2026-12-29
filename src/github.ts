@@ -13,6 +13,7 @@ import {
   GitHubAccounts,
   GitHubRequest,
   GitHubReply,
+  type GitHubResult,
   Repository,
   EnrolledRepository,
 } from "./github-contracts";
@@ -154,22 +155,106 @@ const FileResponse = Schema.Struct({
   size: Schema.Number,
 });
 
+const SYMLINK_TARGET_CHARS = 2048;
+
+const SymlinkResponse = Schema.Struct({
+  type: Schema.Literal("symlink"),
+  path: Schema.String,
+  target: Schema.String,
+});
+
 const BlobListing = Schema.Array(
   Schema.Struct({ path: Schema.String, type: Schema.String, sha: Sha }),
 );
 
-function fileRead(path: string, sha: string, window: FileWindow, totalLines?: number): FileRead {
+function fileRead(
+  path: string,
+  sha: string,
+  window: FileWindow,
+  totalLines?: number,
+  serializedLineCut = false,
+): FileRead {
   const note = describeWindow(window, totalLines).slice(window.text.length).trim();
   const result: FileRead = { kind: "file", path, sha, content: window.text };
 
-  if (window.startLine > 1 || window.nextOffset !== undefined || window.lineCut)
+  if (
+    window.startLine > 1 ||
+    window.nextOffset !== undefined ||
+    window.lineCut ||
+    serializedLineCut
+  )
     result.lines = `${window.startLine}-${window.endLine}`;
 
   if (window.nextOffset !== undefined) result.nextOffset = window.nextOffset;
 
-  if (note) result.note = note;
+  if (serializedLineCut)
+    result.note = `[Line ${window.startLine} does not fit in a 50 KiB JSON reply and was cut; use a shell command such as cut or head -c to read the rest.]`;
+
+  if (note) result.note = result.note ? `${result.note}\n${note}` : note;
 
   return result;
+}
+
+const GITHUB_TOOL_REPLY_BYTES = 50 * 1024;
+
+function fitsGitHubReply(result: typeof GitHubResult.Type) {
+  return Buffer.byteLength(JSON.stringify({ ok: true, result })) <= GITHUB_TOOL_REPLY_BYTES;
+}
+
+function largestFittingFileRead(low: number, high: number, build: (size: number) => FileRead) {
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+
+    if (fitsGitHubReply(build(mid))) low = mid;
+    else high = mid - 1;
+  }
+
+  return build(low);
+}
+
+function boundedFileRead(path: string, sha: string, window: FileWindow, totalLines?: number) {
+  const full = fileRead(path, sha, window, totalLines);
+
+  if (fitsGitHubReply(full)) return full;
+
+  if (!window.lineCut) {
+    const withoutNote = { ...full, note: undefined };
+
+    if (fitsGitHubReply(withoutNote)) return withoutNote;
+  }
+
+  const lines = window.text.split(/(?<=\n)/);
+
+  const keepLines = (count: number) => {
+    const result = fileRead(path, sha, {
+      ...window,
+      text: lines.slice(0, count).join(""),
+      endLine: window.startLine + count - 1,
+      nextOffset: window.startLine + count,
+    });
+
+    return fitsGitHubReply(result) ? result : { ...result, note: undefined };
+  };
+
+  if (lines.length > 1 && fitsGitHubReply(keepLines(1)))
+    return largestFittingFileRead(1, lines.length - 1, keepLines);
+
+  const chars = Array.from(lines[0] ?? "");
+
+  return largestFittingFileRead(0, chars.length, (count) =>
+    fileRead(
+      path,
+      sha,
+      {
+        ...window,
+        text: chars.slice(0, count).join(""),
+        endLine: window.startLine,
+        nextOffset: window.startLine < window.endLine ? window.startLine + 1 : window.nextOffset,
+      },
+      undefined,
+      !window.lineCut,
+    ),
+  );
 }
 
 const DirectoryResponse = Schema.Array(Schema.Struct({ path: Schema.String, type: Schema.String }));
@@ -339,6 +424,25 @@ const WorkflowRun = Schema.Struct({
 });
 
 const WorkflowRuns = Schema.Struct({ workflow_runs: Schema.Array(WorkflowRun) });
+
+const ActionsRuns = Schema.Struct({
+  total_count: Schema.Int,
+  workflow_runs: Schema.Array(
+    Schema.Struct({
+      id: Schema.Int,
+      name: WorkflowRun.fields.name,
+      path: Schema.String,
+      status: Schema.NullOr(Schema.String),
+      conclusion: Schema.NullOr(Schema.String),
+      event: Schema.String,
+      head_branch: Schema.NullOr(Schema.String),
+      head_sha: Schema.String,
+      created_at: Schema.String,
+      updated_at: Schema.String,
+      html_url: Schema.String,
+    }),
+  ),
+});
 
 const WorkflowJobs = Schema.Struct({
   jobs: Schema.Array(
@@ -2956,6 +3060,10 @@ function makeGitHub(
       case "list_pull_request_images":
       case "read_pull_request_checks":
         return `${op.repository} has no pull request #${op.number}`;
+      case "list_workflow_runs":
+        return op.workflow === undefined
+          ? undefined
+          : `${op.repository} has no workflow ${op.workflow}`;
       case "list_workflow_jobs":
         return `${op.repository} has no workflow run ${op.run_id}`;
       case "read_job_log":
@@ -3136,11 +3244,11 @@ function makeGitHub(
       const ref = encodeURIComponent(op.ref);
       const range = { offset: op.offset, limit: op.limit };
 
-      const file = yield* readObject(
+      const response = yield* readObject(
         op.repository,
         `/repos/${op.repository}/contents/${encoded}?ref=${ref}`,
       ).pipe(
-        Effect.flatMap(decode(FileResponse)),
+        Effect.flatMap(decode(Schema.Union([FileResponse, SymlinkResponse]))),
         Effect.map(Option.some),
 
         Effect.catchTag("OperationError", (error) =>
@@ -3148,28 +3256,48 @@ function makeGitHub(
         ),
       );
 
-      if (Option.isNone(file) || (!file.value.content && file.value.size > 0)) {
-        const blob = Option.isSome(file)
-          ? { path: file.value.path, sha: file.value.sha }
-          : yield* Effect.gen(function* () {
-              const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
+      const file = Option.getOrUndefined(response);
 
-              const listing = yield* readObject(
-                op.repository,
-                `/repos/${op.repository}/contents/${parent}?ref=${ref}`,
-              ).pipe(Effect.flatMap(decode(BlobListing)));
+      if (file?.type === "symlink") {
+        const { path, target } = file;
 
-              const entry = listing.find((item) => item.type === "file" && item.path === op.path);
+        const result = { kind: "symlink" as const, path, target };
 
-              if (!entry)
-                return yield* new OperationError({
-                  operation: "github.file",
-                  message: `${op.path} is not a file at ${op.ref}`,
-                  details: { status: 404, object: true },
-                });
+        if (target.length <= SYMLINK_TARGET_CHARS) return { ok: true, result };
 
-              return { path: entry.path, sha: entry.sha };
-            });
+        return {
+          ok: true,
+          result: {
+            ...result,
+            target: target.slice(0, SYMLINK_TARGET_CHARS).toWellFormed(),
+            truncated: true,
+          },
+        };
+      }
+
+      if (file === undefined || (!file.content && file.size > 0)) {
+        const blob =
+          file !== undefined
+            ? { path: file.path, sha: file.sha }
+            : yield* Effect.gen(function* () {
+                const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
+
+                const listing = yield* readObject(
+                  op.repository,
+                  `/repos/${op.repository}/contents/${parent}?ref=${ref}`,
+                ).pipe(Effect.flatMap(decode(BlobListing)));
+
+                const entry = listing.find((item) => item.type === "file" && item.path === op.path);
+
+                if (!entry)
+                  return yield* new OperationError({
+                    operation: "github.file",
+                    message: `${op.path} is not a file at ${op.ref}`,
+                    details: { status: 404, object: true },
+                  });
+
+                return { path: entry.path, sha: entry.sha };
+              });
 
         const window = yield* readWith(
           op.repository,
@@ -3177,14 +3305,15 @@ function makeGitHub(
           rawWindow(range),
         );
 
-        return { ok: true, result: fileRead(blob.path, blob.sha, window, window.totalLines) };
+        return {
+          ok: true,
+          result: boundedFileRead(blob.path, blob.sha, window, window.totalLines),
+        };
       }
 
       const text = yield* attempt("github.file.decode", async () =>
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
-          Uint8Array.from(atob(file.value.content.replace(/\s/g, "")), (char) =>
-            char.charCodeAt(0),
-          ),
+          Uint8Array.from(atob(file.content.replace(/\s/g, "")), (char) => char.charCodeAt(0)),
         ),
       );
 
@@ -3192,7 +3321,7 @@ function makeGitHub(
 
       return {
         ok: true,
-        result: fileRead(file.value.path, file.value.sha, window, window.totalLines),
+        result: boundedFileRead(file.path, file.sha, window, window.totalLines),
       };
     }
 
@@ -3223,18 +3352,26 @@ function makeGitHub(
 
       const start = (page - 1) * TREE_ENTRIES_PER_PAGE;
 
+      const symlink_indices = listing
+        .slice(start, start + TREE_ENTRIES_PER_PAGE)
+        .flatMap((entry, index) => (entry.type === "symlink" ? [index] : []));
+
+      const data = {
+        page,
+        next_page: entries.length > start + TREE_ENTRIES_PER_PAGE ? page + 1 : null,
+        total: entries.length,
+        note: "Lists one directory level; directories end in / and can be listed in turn.",
+        paths: entries.slice(start, start + TREE_ENTRIES_PER_PAGE),
+      };
+
+      const annotated = { kind: "files" as const, data: { ...data, symlink_indices } };
+
       return {
         ok: true,
-        result: {
-          kind: "files",
-          data: {
-            page,
-            next_page: entries.length > start + TREE_ENTRIES_PER_PAGE ? page + 1 : null,
-            total: entries.length,
-            note: "Lists one directory level; directories end in / and can be listed in turn.",
-            paths: entries.slice(start, start + TREE_ENTRIES_PER_PAGE),
-          },
-        },
+        result:
+          symlink_indices.length && fitsGitHubReply(annotated)
+            ? annotated
+            : { kind: "files", data },
       };
     }
 
@@ -3478,6 +3615,52 @@ function makeGitHub(
             combined_state: status.state,
             check_runs: checkRunViews(runs.check_runs),
             statuses: status.statuses,
+          },
+        },
+      };
+    }
+
+    if (op.action === "list_workflow_runs") {
+      const page = op.page ?? 1;
+      const perPage = op.per_page ?? 10;
+
+      const filters = {
+        ...(op.branch !== undefined && { branch: op.branch }),
+        ...(op.head_sha !== undefined && { head_sha: op.head_sha.toLowerCase() }),
+        ...(op.event !== undefined && { event: op.event }),
+      };
+
+      const query = new URLSearchParams({
+        per_page: String(perPage),
+        page: String(page),
+        ...filters,
+      });
+
+      const root = `/repos/${op.repository}/actions`;
+
+      const scope =
+        op.workflow === undefined ? root : `${root}/workflows/${encodeURIComponent(op.workflow)}`;
+
+      const listing = yield* readObject(op.repository, `${scope}/runs?${query}`).pipe(
+        Effect.flatMap(decode(ActionsRuns)),
+      );
+
+      const available = Object.keys(filters).length
+        ? Math.min(listing.total_count, 1000)
+        : listing.total_count;
+
+      return {
+        ok: true,
+        result: {
+          kind: "workflow_runs",
+          data: {
+            page,
+            page_size: perPage,
+            total_count: listing.total_count,
+            next_page: page * perPage < available ? page + 1 : null,
+            runs: listing.workflow_runs
+              .slice(0, perPage)
+              .map(({ html_url, name, ...run }) => ({ ...run, name: name ?? null, url: html_url })),
           },
         },
       };
@@ -4678,11 +4861,14 @@ function makeGitHub(
     else {
       const filter = /^[a-f0-9]{40}$/i.test(target.ref) ? "head_sha" : "branch";
 
-      const created = new Date(target.createdAfter).toISOString();
+      const created =
+        filter === "branch"
+          ? `&created=${encodeURIComponent(`>=${new Date(target.createdAfter).toISOString()}`)}`
+          : "";
 
       const runs = yield* ciRead(
         repository,
-        `${root}/workflows/${encodeURIComponent(target.workflow)}/runs?per_page=10&${filter}=${encodeURIComponent(target.ref)}&created=${encodeURIComponent(`>=${created}`)}`,
+        `${root}/workflows/${encodeURIComponent(target.workflow)}/runs?per_page=10&${filter}=${encodeURIComponent(target.ref)}${created}`,
       ).pipe(Effect.flatMap(decode(WorkflowRuns)));
 
       run = runs.workflow_runs[0];

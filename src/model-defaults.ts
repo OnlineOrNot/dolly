@@ -21,6 +21,7 @@ import {
   type Connected,
   type ModelProvider,
 } from "./models";
+import type { ScopeChange } from "./session-contracts";
 import { goModelInfo, serviceTier, type Effort } from "./model-capabilities";
 
 const KEYS = {
@@ -271,6 +272,34 @@ export type SessionMetadata = {
 
   orchestrator?: boolean;
   scopeDescription?: string;
+  standingProposals?: Partial<
+    Record<
+      "scope" | "instructions",
+      {
+        id: string;
+        target: string;
+        kind: "scope" | "instructions";
+        proposedBy: string;
+        proposedAt: number;
+        text: string;
+        mode: "append" | "replace";
+        base: string | null;
+      }
+    >
+  > & {
+    connection?: {
+      id: string;
+      kind: "connection";
+      name: string;
+      url: string;
+      proposedBy: string;
+      proposedAt: number;
+    };
+  };
+  proposalOutcomes?: Partial<
+    Record<"scope" | "instructions" | "connection", { status: "applied" | "dismissed"; at: number }>
+  >;
+  scopeChange?: ScopeChange & { current?: string };
   legacyScope?: true;
 
   chief?: boolean;
@@ -280,6 +309,8 @@ export type SessionMetadata = {
   workerModel?: string;
 
   spawned?: boolean;
+  followsParentSettings?: boolean;
+  unavailableWorkerModel?: string;
   ownerChiefSpawn?: true;
   openedPull?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
