@@ -685,17 +685,23 @@ function expectStorageRefusal(
   return row;
 }
 
-async function refusedGeneration(stub: ReturnType<typeof env.AGENT.getByName>, id: string) {
+async function refusedGeneration(
+  stub: ReturnType<typeof env.AGENT.getByName>,
+  id: string,
+  timeout?: number,
+) {
   await expect
-    .poll(() =>
-      runInDurableObject(stub, async (agent) => {
-        const conversation = await agent["conversationOf"](id);
+    .poll(
+      () =>
+        runInDurableObject(stub, async (agent) => {
+          const conversation = await agent["conversationOf"](id);
 
-        if (conversation === undefined) throw new Error("Missing session conversation");
-        const state = await agent["harness"].snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT);
+          if (conversation === undefined) throw new Error("Missing session conversation");
+          const state = await agent["harness"].snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT);
 
-        return state?.runFailure?.detail ?? "";
-      }),
+          return state?.runFailure?.detail ?? "";
+        }),
+      { timeout },
     )
     .toContain("instruction files are unavailable");
 }
@@ -1113,6 +1119,9 @@ it.each(["storage", "forbidden", "non-Error", "schema", "etag", "absent"] as con
       return original(key, options);
     });
 
+    const retries = failure === "storage" || failure === "forbidden" || failure === "non-Error";
+
+    if (retries) vi.spyOn(Math, "random").mockReturnValue(0);
     await prompt(id, "Try the current head");
 
     if (failure === "absent") {
@@ -1124,10 +1133,10 @@ it.each(["storage", "forbidden", "non-Error", "schema", "etag", "absent"] as con
       return;
     }
 
-    await finished(id, INSTRUCTIONS_UNAVAILABLE);
+    await finished(id, INSTRUCTIONS_UNAVAILABLE, retries ? 2_500 : undefined);
     expect(requests).toHaveLength(1);
 
-    if (failure === "storage" || failure === "forbidden" || failure === "non-Error") {
+    if (retries) {
       expect(attempts).toBeGreaterThan(1);
       expect(attempts).toBeLessThanOrEqual(3);
 
@@ -1181,9 +1190,11 @@ it.each(["exhaust", "abort"] as const)(
         throw instructionGetError();
       });
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const began = Date.now();
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => Date.now() - began);
+      const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
 
       try {
-        const began = Date.now();
         const settled = vi.fn();
 
         const preflight = agent["prepareInstructionRequest"](
@@ -1197,7 +1208,15 @@ it.each(["exhaust", "abort"] as const)(
         await vi.advanceTimersByTimeAsync(0);
         expect.soft(attempts).toHaveLength(1);
 
-        if (outcome === "abort") controller.abort(cancelled);
+        if (outcome === "abort") {
+          await vi.advanceTimersByTimeAsync(200);
+          expect(attempts).toHaveLength(1);
+          expect(settled).not.toHaveBeenCalled();
+          controller.abort(cancelled);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(settled).toHaveBeenCalledExactlyOnceWith(cancelled);
+        }
+
         await vi.advanceTimersByTimeAsync(10_000);
         expect(settled).toHaveBeenCalledOnce();
         await preflight;
@@ -1219,6 +1238,8 @@ it.each(["exhaust", "abort"] as const)(
           );
         }
       } finally {
+        random.mockRestore();
+        clock.mockRestore();
         vi.useRealTimers();
       }
     });
@@ -2335,12 +2356,22 @@ it("does not retry an image GET after using its one retry to recover HEAD", asyn
   expect(requests).toHaveLength(0);
 });
 
-it.each([true, false])(
-  "logs only a final refusal after both retry paths (heads recover=%s)",
-  async (recover) => {
-    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
-    const id = await claudeSession();
+it.each(["recover", "exhaust", "mixed"] as const)(
+  "logs head recoveries independently of the final refusal after both retry paths (%s)",
+  async (outcome) => {
+    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, {
+      web: true,
+      orchestrator: outcome === "mixed",
+    });
+    const id = await claudeSession(outcome === "mixed");
     const policy = "SENTINEL_POLICY_AFTER_RETRIES";
+    const scope = instructions.scopeKeyForAddress(id);
+
+    if (scope === undefined) throw new Error("Missing fixture instruction scope");
+    const agentsHead = `v1/${scope}/AGENTS/head`;
+    const notesHead = `v1/${scope}/NOTES/head`;
+
+    if (outcome === "mixed") await editInstruction(id, scope, "NOTES", null, "Fixture notes");
     await editInstruction(id, "global", "AGENTS", null, policy);
 
     const requests = capturePolicyPayloads(() =>
@@ -2353,33 +2384,69 @@ it.each([true, false])(
 
     const { get, original } = await instructionBucket(id);
     let attempts = 0;
+    let notesAttempts = 0;
+    const notesError = new Error("R2 GET failed: 504 Fixture notes unavailable");
 
     get.mockImplementation(async (key, options) => {
-      if (key === PREFLIGHT_HEAD && (++attempts === 1 || !recover)) throw instructionGetError();
+      if (outcome === "mixed" ? key === agentsHead : key === PREFLIGHT_HEAD) {
+        if (++attempts === 1 || outcome === "exhaust") throw instructionGetError();
+
+        if (outcome === "mixed") return null;
+      }
+
+      if (outcome === "mixed" && key === notesHead) {
+        notesAttempts++;
+        throw notesError;
+      }
 
       return original(key, options);
     });
-    const refusals = captureInstructionRefusals();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const refusals = () =>
+      warn.mock.calls.filter(([line]) => String(line).includes("instruction_request_refused"));
+
+    vi.spyOn(Math, "random").mockReturnValue(0);
     await prompt(id, "Exercise both retry paths");
 
-    if (recover) {
+    if (outcome === "recover") {
       await finished(id, "Recovered answer");
       expect(requests).toHaveLength(1);
       expect(occurrences(requests[0], policy)).toBe(1);
       expect(refusals()).toEqual([]);
     } else {
-      await refusedGeneration(await agentFor(env, id), id);
+      await refusedGeneration(await agentFor(env, id), id, 2_500);
       expect(requests).toHaveLength(0);
       expectStorageRefusal(
         refusals(),
         "storage_transient_exhausted",
-        Array.from({ length: attempts }, () => ({
+        Array.from({ length: outcome === "mixed" ? notesAttempts : attempts }, () => ({
           name: "Error",
-          message: instructionGetError().message,
+          message: outcome === "mixed" ? notesError.message : instructionGetError().message,
         })),
       );
     }
 
+    const recoveries = warn.mock.calls.filter(([line]) =>
+      String(line).includes("instruction_read_recovered"),
+    );
+
+    if (outcome === "exhaust") {
+      expect(recoveries).toEqual([]);
+    } else {
+      expect(recoveries).toEqual([[expect.any(String)]]);
+      const row: unknown = JSON.parse(String(recoveries[0]?.[0]));
+      expect(row).toEqual({
+        event: "instruction_read_recovered",
+        storageRead: {
+          attempts: [{ name: "Error", message: instructionGetError().message }],
+          attemptCount: 2,
+          elapsedMs: expect.any(Number),
+        },
+      });
+    }
+
+    if (outcome === "mixed") expect(notesAttempts).toBe(3);
     expect(provenance.mock.calls).toEqual([[id], [id]]);
     expect(attempts).toBeGreaterThanOrEqual(2);
     expect(attempts).toBeLessThanOrEqual(3);
