@@ -14,7 +14,7 @@ jobs:
   plan:
     # Enforce the actor allowlist in repository Actions policies as well: PRs can edit this file.
     # Allow the owner, Dolly, and Cloudflare Autofix only when the same account triggered the run.
-    if: github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]"]'), github.actor)
+    if: github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]", "dolly-vsyozbcf[bot]"]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs:
@@ -32,7 +32,7 @@ jobs:
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}
   verify:
-    if: github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]"]'), github.actor)
+    if: github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]", "dolly-vsyozbcf[bot]"]'), github.actor)
     needs: plan
     name: verify (${{ matrix.suite }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -91,7 +91,7 @@ jobs:
           retention-days: 14
   # Preserve the existing required status while waiting for every suite.
   check:
-    if: always() && github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]"]'), github.actor)
+    if: always() && github.actor == github.triggering_actor && contains(fromJSON('["rozenmd", "dolly-session-bot[bot]", "cloudflare-workers-and-pages[bot]", "dolly-vsyozbcf[bot]"]'), github.actor)
     needs: [plan, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 1
