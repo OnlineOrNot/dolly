@@ -59,7 +59,7 @@ export default Alchemy.Stack(
       type: "self_hosted",
       name: "Dolly",
       domain: config.hostname,
-      sessionDuration: "24h",
+      sessionDuration: "720h",
       allowedIdps: [pin.identityProviderId],
       httpOnlyCookieAttribute: true,
       policies: applicationPolicies(config.emails, config.serviceTokenId),
