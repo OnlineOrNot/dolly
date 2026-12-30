@@ -8,6 +8,7 @@ import {
 } from "./task-state";
 import type { TaskMode } from "./task-boundary";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { Buffer } from "node:buffer";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -127,6 +128,7 @@ import {
   scopeKeyForAddress,
   type InstructionLeader,
   type InstructionScopeKey,
+  type InstructionReadDiagnostics,
 } from "./instructions";
 import {
   formatHandoffEvidence,
@@ -208,6 +210,7 @@ import {
   branchFor,
   type WorkspaceState,
 } from "./workspace";
+import { WORKSPACE_DIFF_SCRIPT } from "./workspace-diff";
 import {
   PUBLIC_WRITE_RULE,
   type Visibility,
@@ -368,6 +371,8 @@ import {
   ChildRequest,
   ChildMessage,
   SessionModel,
+  SessionModelInput,
+  canonicalModel,
   modelProvider,
   DEFAULT_AUTO_FALLBACK,
   DEFAULT_OPENAI_MODEL,
@@ -561,6 +566,7 @@ import {
   runningSessions,
   withWorkspaces,
   type SessionListCounts,
+  type SessionListWork,
   type SessionRowContext,
 } from "./session-list";
 import {
@@ -727,6 +733,7 @@ import {
   MODEL_NOTICE_ENTRY,
   modelAvailable,
   providerOf,
+  resolveFallback,
   returnEntry,
   startModel,
   switchEntry,
@@ -842,9 +849,10 @@ const StoredCreatedSessionOrigin = Schema.Union([
 
 type RequestEpochSlot = { state?: ContextEpoch };
 
-type PendingInstructionRefusal =
+type PendingInstructionRefusal = (
   | { kind: "decline"; code?: InstructionRefusalReason }
-  | { kind: "model_error"; code: InstructionRefusalReason; detail: string };
+  | { kind: "model_error"; code: InstructionRefusalReason; detail: string }
+) & { storageRead?: InstructionReadDiagnostics };
 
 const InstructionOrigin = Schema.Union([
   Schema.Struct({
@@ -1703,8 +1711,6 @@ const DEPTH_KEY = "session-home:depth";
 const spawnKeyFor = (parentPublicId: string, spawnKey: string) =>
   `spawn:${parentPublicId}:${spawnKey}`;
 
-const conversationIdOf = (id: string): PullOwner => (/^\d+$/.test(id) ? Number(id) : id);
-
 const PULL_OWNED_PREFIX = "session-pull-owned:";
 
 const childBranchKey = (publicId: string) => `child-branch:${publicId}`;
@@ -2285,6 +2291,31 @@ type SessionListSnapshot = {
   reason?: string;
 };
 
+type ListDiagnostics = {
+  handlerEntryAtMs: number;
+  baseline: "not_checked" | "no_baseline" | "within_limit" | "older_than_limit";
+  baselineAgeMs: number | null;
+  work: SessionListWork;
+};
+
+const listDiagnostics = (
+  handlerEntryAtMs: number,
+  baseline: ListDiagnostics["baseline"] = "not_checked",
+  baselineAgeMs: number | null = null,
+): ListDiagnostics => ({
+  handlerEntryAtMs,
+  baseline,
+  baselineAgeMs,
+  work: {
+    sessionsEnumerated: 0,
+    rowsBuilt: 0,
+    summaryCacheHits: 0,
+    summaryCacheMisses: 0,
+    summaryEntriesRead: 0,
+    storedRowsSelected: 0,
+  },
+});
+
 type ListGlobals = {
   secrets: readonly string[];
   redaction: string;
@@ -2375,6 +2406,8 @@ const StreamAttachment = Schema.Struct({
 
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
+type StreamOpen = { handlerEntryAtMs: number; upgradeSignInIoMs: number };
+
 type FallbackReturn = {
   returned: boolean;
 
@@ -2432,6 +2465,9 @@ export class Agent extends DurableObject<Env> {
   private readonly instructionAudiences = new Map<ConversationId, Audience>();
   private readonly requestEpochs = new Map<ConversationId, RequestEpochSlot>();
 
+  private readonly bootId: string;
+  private readonly instanceStartedAt: number;
+  private initGateIoMs: number | null = null;
   private readonly rows: RowsMeter;
   private models!: ReturnType<typeof createModels>;
   private readonly credentials: Credentials;
@@ -3186,7 +3222,9 @@ export class Agent extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
 
-    this.rows = new RowsMeter(ctx.storage);
+    this.instanceStartedAt = Date.now();
+    this.bootId = crypto.randomUUID();
+    this.rows = new RowsMeter(ctx.storage, (at) => this.instanceMarker(at));
 
     this.credentials = new Credentials(ctx.storage, () => this.redaction?.invalidate());
     this.redaction =
@@ -3253,12 +3291,16 @@ export class Agent extends DurableObject<Env> {
       storage: ctx.storage,
       screenshots: env.SCREENSHOTS,
     });
+    const gateStartedAt = Date.now();
+
     void ctx
       .blockConcurrencyWhile(() =>
         this.rows.scope("initialize", () => Effect.runPromise(this.initialize())),
       )
-      .then(() =>
-        this.rows.scope("initialize", () => {
+      .then(() => {
+        this.initGateIoMs = Math.max(0, Date.now() - gateStartedAt);
+
+        return this.rows.scope("initialize", () => {
           if (this.role === "owner") this.sessionsFeed.resume();
 
           ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
@@ -3286,8 +3328,17 @@ export class Agent extends DurableObject<Env> {
             );
 
           return this.resumeStreams();
-        }),
-      );
+        });
+      });
+  }
+
+  private instanceMarker(at = Date.now()) {
+    return {
+      bootId: this.bootId,
+      instanceAgeMs: Math.max(0, at - this.instanceStartedAt),
+      initGateIoMs: this.initGateIoMs,
+      role: this.role,
+    };
   }
 
   private async migrationDone(key: string) {
@@ -5186,7 +5237,9 @@ export class Agent extends DurableObject<Env> {
 
     if (plan.kind === "web") {
       if (recorded === undefined) {
-        const modelId = Option.getOrUndefined(Schema.decodeUnknownOption(SessionModel)(plan.model));
+        const modelId = Option.getOrUndefined(
+          Schema.decodeUnknownOption(SessionModelInput)(plan.model),
+        );
 
         if (modelId === undefined)
           return {
@@ -10175,40 +10228,6 @@ export class Agent extends DurableObject<Env> {
     return await this.rowOrigin(canonicalSessionId(publicId));
   }
 
-  async ownerPullAuthority(
-    publicId: string,
-    repository: string,
-    number: number,
-  ): Promise<boolean | null | undefined> {
-    this.ownerOnly();
-
-    const id = parsePublicId(publicId);
-
-    if (id === undefined) return false;
-
-    this.rows.count("ownerServices.pullAuthority");
-
-    const key = pullOwnerKey(repository, number);
-    const recorded = await this.ctx.storage.get<unknown>([key, homeKey(id), CHIEF_KEY]);
-
-    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
-
-    if (!recorded.has(key)) return null;
-
-    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(recorded.get(key)));
-
-    if (opener === undefined) return undefined;
-
-    // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
-    if (isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id)) return true;
-
-    if (!Schema.is(Schema.String)(opener)) return false;
-
-    if (canonicalSessionId(opener) === id) return true;
-
-    return (await this.ctx.storage.get<string>(remoteParentKey(opener))) === id;
-  }
-
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
     this.rows.count("ownerServices.rowPull");
@@ -11047,7 +11066,7 @@ export class Agent extends DurableObject<Env> {
         "Read UTF-8 files from any public GitHub repository using read_file with a full owner/repository, path and ref; reads return up to 2000 lines or 50 KiB from an optional 1-based offset (limit for fewer), and nextOffset says where to continue. An explicitly reported symlink returns its path and target. Discover paths with list_files (repository, ref, optional directory path, page) instead of guessing; it lists one directory level, directories end in / and can be listed in turn, and symlink_indices, when present, gives zero-based indices in the current page of paths; no App connection, approved account or sandbox checkout is needed for public reads. Private reads and all writes require the connected App and an approved account. List App repositories, create branches, write files with an expected sha (write_file message, the commit message, is at most 200 characters), and open pull requests (title at most 200 characters, body at most 32,768) without sandbox credentials; writes may target any branch except the default branch. Review pull requests: read_pull_request (metadata, head SHA, and mergeability: mergeable, conflicting with the base, or unknown while GitHub computes it), list_pull_request_files (paged diff patches), list_pull_request_comments (discussion, reviews and inline threads with their resolved state, newest activity first, nothing truncated; the first call returns a cursor: pass it with next_page to read the rest of that same read; filter unresolved for open review threads only) and read_pull_request_checks work anonymously for public repos; read_pull_request_checks gives each check run's id, app (slug and name), status, conclusion, details_url and output (title and the first 1,500 characters of its summary, within a budget shared by all checks), failed checks first, and a failed check from an App other than GitHub Actions carries a hint on where to read it. Use list_workflow_runs (repository, optional workflow file name or ID, branch, head_sha, event, page, per_page) to find GitHub Actions runs not attached to a pull request, such as a deploy after a merge. Pages default to 10 runs (max 25); next_page is null when there are no more. head_sha must be a full 40-character hex SHA. Pass its run ID to list_workflow_jobs, then a job ID to read_job_log. Read GitHub Actions logs here, never through the sandbox: read_job_log (repository, job_id) returns the job's failed steps, the line numbers of ##[error] annotations and the last 300 lines (timestamps and colour codes stripped); pass offset/limit (up to 2000 lines or 50 KiB) to read elsewhere; " +
         jobLogOffset +
         ". A job_id is the id of a check run whose app is github-actions in read_pull_request_checks, or the number after /job/ in an Actions URL; read_job_log can't read checks other Apps report (a hosted build or deploy service): read their output and details_url, or the provider's own tooling, such as a connected MCP server for that provider. list_workflow_jobs (repository, run_id) lists a run's jobs with ids and steps. Logs exist only once a job completes. Workflow: read the PR, list its files, optionally check out the head SHA in the sandbox, then create_review with commit_id set to that head SHA and inline comments anchored by path, line and side (RIGHT for new or context lines, LEFT for removed lines; start_line for ranges). Lines must fall inside the diff hunks. Use event PENDING to leave the review unsubmitted for a human, COMMENT to publish; approvals and change requests are not available. reply_to_review_comment answers an existing thread; resolve_review_thread (repository, number, comment_id of any comment in it) marks a thread resolved. update_pull_request edits only a pull request's title and/or body (repository, number, title?, body?); body replaces the whole description, so read_pull_request first to keep what should stay. A pull request is opened as a draft, which is not ready for a person to review or merge (where GitHub offers no drafts it opens as a normal one and the result says so): mark_pull_request_ready takes it out of draft only once its checks have passed on the latest head, it is mergeable and no review thread from a trusted author is unresolved, and convert_pull_request_to_draft puts it back while it is not. Look at a pull request's images with list_pull_request_images (repository, number, page?): up to 4 pictures from the description, discussion comments, reviews and review threads, as images you can see, each with where it appeared, its alt text and its author's trusted flag; read_pull_request and list_pull_request_comments only count them. Never merges, reopens or retargets pull requests and never writes the default branch. Mutations are not automatically replayed; inspect GitHub (read_pull_request and list_pull_request_comments) after an interrupted write before trying again, to avoid duplicate comments or reviews. " +
-        "close_pull_request (repository, number, comment?) closes an open PR Dolly opened; only the opening session, its parent or the Dolly chief may use it, never a read-only or automatic review session. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
+        "close_pull_request (repository, number, comment?) closes an open PR. Any writable session can close a PR or change its draft state where the GitHub App has access; read-only sessions, including automatic reviews, cannot. An optional comment (at most 32,768 characters) is posted before closing; if posting fails, closing is not attempted. Closed and merged PRs are refused without commenting. " +
         `Public repositories: PR titles and bodies, reviews, comments, write_file content and commit messages are public. ${PUBLIC_WRITE_RULE} A write to a public repository that names a repository the App can reach that isn't public fails with names_private_repository: rewrite it and try again.`,
       parameters: githubSchema,
       prepareArguments: (input) => {
@@ -11810,8 +11829,14 @@ export class Agent extends DurableObject<Env> {
           beforeRequest: async ({ messages }, api, context) => {
             let refusal: InstructionRefusalReason | undefined;
 
-            const refuse = (code: InstructionRefusalReason | undefined) => {
+            let storageRead: InstructionReadDiagnostics | undefined;
+
+            const refuse = (
+              code: InstructionRefusalReason | undefined,
+              diagnostics?: InstructionReadDiagnostics,
+            ) => {
               refusal = code ?? "revision_or_rpc_failure";
+              storageRead = diagnostics;
             };
 
             try {
@@ -11901,6 +11926,7 @@ export class Agent extends DurableObject<Env> {
                   kind: "model_error",
                   code: refusal,
                   detail,
+                  storageRead,
                 });
 
               return { messages: this.instructionRequests.refuse(detail) };
@@ -11918,8 +11944,8 @@ export class Agent extends DurableObject<Env> {
               sessionMetadataKey(api.conversationId),
             );
 
-            const speed =
-              metadata?.fallback?.to === model.id ? metadata.fallback.speed : metadata?.speed;
+            const fallback = resolveFallback(metadata?.fallback);
+            const speed = fallback?.to === model.id ? fallback.speed : metadata?.speed;
 
             const plan = speed === "ultrafast" ? await this.chatgptPlan() : undefined;
 
@@ -12029,11 +12055,11 @@ export class Agent extends DurableObject<Env> {
               return undefined;
             }
 
-            const { sections: files, refusalReason } = await instructionFiles(
-              this.env,
-              audience,
-              context.abortSignal,
-            );
+            const {
+              sections: files,
+              refusalReason,
+              storageRead,
+            } = await instructionFiles(this.env, audience, context.abortSignal);
 
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
@@ -12041,6 +12067,7 @@ export class Agent extends DurableObject<Env> {
               this.stageInstructionRefusal(api.taskId, {
                 kind: "decline",
                 code: refusalReason,
+                storageRead,
               });
 
               return { decline: true };
@@ -14018,27 +14045,10 @@ export class Agent extends DurableObject<Env> {
     const reply = await this.githubExecute(input, {
       ...options,
       secrets,
-      caller: id,
-      parentOf: (session) => this.sessionParent(session),
 
       ...(this.role === "session" && {
         onPullOpened: (openedNodeId) => {
           nodeId = openedNodeId;
-        },
-        authority: async (repository, number, caller) => {
-          const own = this.adopted?.publicId;
-
-          if (own === undefined || caller !== id) return undefined;
-
-          try {
-            return await this.env.AGENT.getByName("owner").ownerPullAuthority(
-              own,
-              repository,
-              number,
-            );
-          } catch {
-            return undefined;
-          }
         },
       }),
     });
@@ -14101,22 +14111,6 @@ export class Agent extends DurableObject<Env> {
     }
 
     return reply;
-  }
-
-  private sessionParent(session: PullOwner): Promise<PullOwner | undefined> {
-    if (Schema.is(Schema.String)(session))
-      return this.ctx.storage
-        .get<string>(remoteParentKey(session))
-        .then((parent) => (parent === undefined ? undefined : conversationIdOf(parent)));
-
-    return this.harness
-      .commit(
-        async (tx) =>
-          // SAFETY: session ids are conversation ids (the tool is handed one by its own session).
-          (await tx.conversation(session as ConversationId))?.owner?.conversationId,
-        BACKGROUND_CONTEXT,
-      )
-      .then((parent) => (parent === undefined ? undefined : Number(parent)));
   }
 
   githubConfigureWebhook(input: typeof WebhookSetup.Type) {
@@ -15863,7 +15857,7 @@ export class Agent extends DurableObject<Env> {
         case "wait_for_dependencies":
           return sandbox.waitForDependencies();
         case "diff":
-          return sandbox.run("git diff --binary HEAD");
+          return sandbox.run(WORKSPACE_DIFF_SCRIPT);
         case "commit":
           return sandbox.run(
             `git add -A && git commit -m ${shellQuote(input.message)}`,
@@ -16290,8 +16284,9 @@ export class Agent extends DurableObject<Env> {
     cause: { reason: "usage" | "unavailable"; resetsAt?: number; piRetries: boolean },
   ): Promise<boolean> {
     const program = Effect.gen({ self: this }, function* () {
-      const from = message.model;
+      const from = canonicalModel(message.model);
       const metadata = yield* this.sessionMetadata(conversationId);
+      const fallback = resolveFallback(metadata?.fallback);
       const defaults = yield* this.storedDefaults();
       const { connected, goModels } = yield* this.modelAccess;
       const worker = metadata?.spawned === true;
@@ -16303,9 +16298,9 @@ export class Agent extends DurableObject<Env> {
       const refuse = (text: string) =>
         this.noticeEntry(conversationId, from, text).pipe(Effect.as(false));
 
-      if (metadata?.fallback?.to === from)
+      if (fallback?.to === from)
         return yield* refuse(
-          `${from} ${ranOut}. It is the fallback for ${metadata.fallback.from}, and Dolly doesn't fall back twice, so the run stops here. ${metadata.fallback.from} is tried again at the first run after ${new Date(metadata.fallback.returnAt).toISOString()}.`,
+          `${from} ${ranOut}. It is the fallback for ${fallback.from}, and Dolly doesn't fall back twice, so the run stops here. ${fallback.from} is tried again at the first run after ${new Date(fallback.returnAt).toISOString()}.`,
         );
 
       const enabled = metadata?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
@@ -16315,12 +16310,14 @@ export class Agent extends DurableObject<Env> {
           `${from} ${ranOut}. Auto-fallback is off, so the run stops here. Turn it on, or choose another model.`,
         );
 
-      const target = worker ? metadata?.fallbackTarget : fallbackChoice(defaults);
+      const choice = worker ? metadata?.fallbackTarget : fallbackChoice(defaults);
 
-      if (!target)
+      if (!choice)
         return yield* refuse(
           `${from} ${ranOut}. No fallback is set, so the run stops here. Set one in ${where}, or choose another model.`,
         );
+
+      const target = { ...choice, model: canonicalModel(choice.model) };
 
       if (target.model === from)
         return yield* refuse(
@@ -16602,7 +16599,8 @@ export class Agent extends DurableObject<Env> {
 
     const program = Effect.gen({ self: this }, function* () {
       const metadata = yield* this.sessionMetadata(conversationId);
-      const state = metadata?.fallback;
+      const saved = metadata?.fallback;
+      const state = resolveFallback(saved);
 
       if (!state) {
         this.fallbackReturns.delete(key);
@@ -16619,7 +16617,7 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.transaction(async (tx) => {
               const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
               await tx.put(sessionMetadataKey(conversationId), { ...latest, fallback: undefined });
               await tx.delete(fallbackReturnKey(conversationId));
 
@@ -16641,7 +16639,7 @@ export class Agent extends DurableObject<Env> {
             this.ctx.storage.transaction(async (tx) => {
               const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
               await tx.put(fallbackReturnKey(conversationId), at);
 
               return true;
@@ -16672,7 +16670,7 @@ export class Agent extends DurableObject<Env> {
         conversation.agent(BACKGROUND_CONTEXT),
       );
 
-      if (agent.model?.modelId !== state.to) {
+      if (canonicalModel(agent.model?.modelId ?? "") !== state.to) {
         yield* clear();
 
         return { returned: false, state } satisfies FallbackReturn;
@@ -16687,7 +16685,7 @@ export class Agent extends DurableObject<Env> {
           this.ctx.storage.transaction(async (tx) => {
             const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
-            if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+            if (JSON.stringify(latest?.fallback) !== JSON.stringify(saved)) return false;
             await tx.put(fallbackReturnKey(conversationId), state.returnAt);
 
             return true;
@@ -16722,9 +16720,10 @@ export class Agent extends DurableObject<Env> {
           );
 
           if (
-            JSON.stringify(latest?.fallback) !== JSON.stringify(state) ||
+            JSON.stringify(latest?.fallback) !== JSON.stringify(saved) ||
             (await isWorking(tx, conversationId)) ||
-            (await tx.doc(AgentDoc, conversationId)).model?.modelId !== state.to
+            canonicalModel((await tx.doc(AgentDoc, conversationId)).model?.modelId ?? "") !==
+              state.to
           )
             return false;
 
@@ -16885,9 +16884,11 @@ export class Agent extends DurableObject<Env> {
 
       if (!snapshot) throw new Error("Parent not found");
 
+      const currentModel = canonicalModel(current.model?.modelId ?? "");
+
       if (
         metadata.followsParentSettings === undefined &&
-        (snapshot.snapshot === undefined || snapshot.snapshot !== current.model?.modelId)
+        (snapshot.snapshot === undefined || canonicalModel(snapshot.snapshot) !== currentModel)
       )
         return;
 
@@ -16916,17 +16917,17 @@ export class Agent extends DurableObject<Env> {
       const startedOn = resolved.onFallback && snapshot.worker.startedOn;
       const preferred = startedOn ? startedOn.from : resolved.model;
 
+      const fallback = resolveFallback(metadata.fallback);
+
       const keepFallback =
-        metadata.fallback !== undefined &&
-        (unavailable !== undefined || metadata.fallback.from === preferred) &&
-        metadata.fallback.to === current.model?.modelId;
+        fallback !== undefined &&
+        (unavailable !== undefined || fallback.from === preferred) &&
+        fallback.to === currentModel;
 
       const targetModel =
-        unavailable !== undefined || keepFallback
-          ? (current.model?.modelId ?? resolved.model)
-          : resolved.model;
+        unavailable !== undefined || keepFallback ? currentModel || resolved.model : resolved.model;
 
-      const changedModel = current.model?.modelId !== targetModel;
+      const changedModel = currentModel !== targetModel;
 
       const defaults = await Effect.runPromise(this.storedDefaults());
       const returnEffort = resolved.effort ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
@@ -16939,10 +16940,10 @@ export class Agent extends DurableObject<Env> {
           );
 
       const nextFallback =
-        keepFallback && metadata.fallback
+        keepFallback && fallback
           ? {
-              ...metadata.fallback,
-              returnThinkingLevel: normalizeEffort(metadata.fallback.from, returnEffort),
+              ...fallback,
+              returnThinkingLevel: normalizeEffort(fallback.from, returnEffort),
               speed: fallbackTarget?.speed ?? DEFAULT_SPEED,
             }
           : startedOn && unavailable === undefined
@@ -17000,7 +17001,9 @@ export class Agent extends DurableObject<Env> {
 
         if (changedModel || thinkingLevel !== current.thinkingLevel)
           await configure(tx, id, {
-            model: { provider: modelProvider(targetModel), modelId: targetModel },
+            ...(changedModel && {
+              model: { provider: modelProvider(targetModel), modelId: targetModel },
+            }),
             thinkingLevel,
           });
 
@@ -17610,7 +17613,7 @@ export class Agent extends DurableObject<Env> {
 
         const speed = input.speed ?? defaults.speed ?? DEFAULT_SPEED;
 
-        const modelId = yield* Schema.decodeUnknownEffect(SessionModel)(
+        const modelId = yield* Schema.decodeUnknownEffect(SessionModelInput)(
           start?.model ?? model ?? defaultModel,
         ).pipe(
           Effect.mapError(
@@ -19794,7 +19797,7 @@ export class Agent extends DurableObject<Env> {
 
     if (Option.isSome(profile) && profile.value.reviews === true) {
       const model = Option.getOrUndefined(
-        Schema.decodeUnknownOption(SessionModel)(
+        Schema.decodeUnknownOption(SessionModelInput)(
           await this.ctx.storage.get(LEGACY_REVIEW_MODEL_KEY),
         ),
       );
@@ -20470,9 +20473,16 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessions() {
+    const handlerEntryAtMs = Date.now();
+
     this.ownerOnly();
 
-    const { sessions, mutated, mutationCause } = await this.buildSessions("all");
+    const { sessions, mutated, mutationCause } = await this.buildSessions(
+      "all",
+      undefined,
+      false,
+      listDiagnostics(handlerEntryAtMs),
+    );
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
@@ -20480,16 +20490,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessionRow(id: string) {
-    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id, handlerEntryAtMs));
   }
 
-  private async buildSessionRow(raw: string) {
+  private async buildSessionRow(raw: string, handlerEntryAtMs: number) {
     if (this.role === "session") return await this.buildOwnRow(raw);
 
     this.ownerOnly();
 
     const id = canonicalSessionId(raw);
-    const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
+
+    const { sessions, mutated, mutationCause } = await this.buildSessions(
+      "all",
+      id,
+      false,
+      listDiagnostics(handlerEntryAtMs),
+    );
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
@@ -20554,7 +20572,11 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
-    return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scopeOuter("route:sessions", () =>
+      this.pageSessions(scope, validators, handlerEntryAtMs),
+    );
   }
 
   private async instructionAddress(
@@ -20605,11 +20627,21 @@ export class Agent extends DurableObject<Env> {
   }
 
   async instructionLeaders(): Promise<InstructionLeader[]> {
+    const handlerEntryAtMs = Date.now();
+
     this.ownerOnly();
 
     return this.rows.scopeOuter("route:sessions", async () => {
       const chief = await this.chiefRecord();
-      const { sessions } = await this.readSessions("all", undefined, false, "editor");
+
+      const { sessions } = await this.readSessions(
+        "all",
+        undefined,
+        false,
+        listDiagnostics(handlerEntryAtMs),
+        "editor",
+      );
+
       const leaders: InstructionLeader[] = [];
 
       for (const row of sessions) {
@@ -20648,7 +20680,8 @@ export class Agent extends DurableObject<Env> {
 
   private async pageSessions(
     scope: SessionScope,
-    validators?: number | number[],
+    validators: number | number[] | undefined,
+    handlerEntryAtMs: number,
   ): Promise<{
     version: number;
     notModified: boolean;
@@ -20676,9 +20709,17 @@ export class Agent extends DurableObject<Env> {
     if (conditional && held && Date.now() - held.builtAt < SESSIONS_TRUST_MS && !due && !verify)
       return { version, notModified: true, counts: held.counts };
 
-    const authoritative = cold || !!(held && Date.now() - held.builtAt >= SESSIONS_TRUST_MS);
+    const baselineAgeMs = held ? Date.now() - held.builtAt : null;
+    const stale = baselineAgeMs !== null && baselineAgeMs >= SESSIONS_TRUST_MS;
+    const authoritative = cold || stale;
 
-    const built = await this.buildSessions(scope, undefined, authoritative);
+    const diagnostics = listDiagnostics(
+      handlerEntryAtMs,
+      baselineAgeMs === null ? "no_baseline" : stale ? "older_than_limit" : "within_limit",
+      baselineAgeMs === null ? null : Math.max(0, baselineAgeMs),
+    );
+
+    const built = await this.buildSessions(scope, undefined, authoritative, diagnostics);
     const buildMs = performance.now() - started;
     const { sessions, counts, mutated, mutationCause, expiresAt } = built;
 
@@ -20760,6 +20801,7 @@ export class Agent extends DurableObject<Env> {
         proofMs: Math.max(0, Math.round(proofAt - encodedAt)),
         totalMs: this.elapsedMs(started),
         notModified,
+        ...this.listDiagnosticFields(diagnostics),
       });
 
     return notModified
@@ -20767,8 +20809,17 @@ export class Agent extends DurableObject<Env> {
       : { version, body, counts, notModified, reason, bump: bump() };
   }
 
-  private async buildSessions(scope: SessionScope, only?: string, authoritative = false) {
-    const built = await this.readSessions(scope, only, authoritative);
+  private listDiagnosticFields({ work, ...baseline }: ListDiagnostics) {
+    return { ...baseline, ...work, ...this.instanceMarker() };
+  }
+
+  private async buildSessions(
+    scope: SessionScope,
+    only?: string,
+    authoritative = false,
+    diagnostics = listDiagnostics(Date.now()),
+  ) {
+    const built = await this.readSessions(scope, only, authoritative, diagnostics);
 
     if (this.nextListExpiry !== built.expiresAt) {
       this.nextListExpiry = built.expiresAt;
@@ -20784,6 +20835,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     authoritative: boolean,
+    diagnostics: ListDiagnostics,
     mode: "normal" | "editor" = "normal",
   ) {
     const started = performance.now();
@@ -20806,9 +20858,10 @@ export class Agent extends DurableObject<Env> {
         globals,
         now,
         ready ? "authoritative" : "not_ready",
+        diagnostics.work,
       );
     } else {
-      built = await this.storedSessions(scope, only, globals, now);
+      built = await this.storedSessions(scope, only, globals, now, diagnostics.work);
     }
 
     if (mode === "normal") this.scheduleSessionListMaintenance(globals);
@@ -20823,6 +20876,7 @@ export class Agent extends DurableObject<Env> {
       ready,
       dirty: this.sessionList.dirtyCount(),
       ms: this.elapsedMs(started),
+      ...this.listDiagnosticFields(diagnostics),
     });
 
     return this.chiefRows(built, globals);
@@ -20860,6 +20914,7 @@ export class Agent extends DurableObject<Env> {
     globals: ListGlobals,
     now = Date.now(),
     reason = "live",
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const upto = this.sessionList.dirtySnapshot();
     const remote = await this.remoteSessionFacts();
@@ -20875,6 +20930,7 @@ export class Agent extends DurableObject<Env> {
       globals.chiefTitle,
       remote,
       now,
+      work,
     );
 
     const cached = new Map<string, CachedPullSummary>();
@@ -20918,6 +20974,7 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     globals: ListGlobals,
     now = Date.now(),
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const running = await this.runningIds();
 
@@ -20929,17 +20986,17 @@ export class Agent extends DurableObject<Env> {
 
     if (dirtyBudget > 0) this.sessionList.markExpired(now, dirtyBudget);
 
-    if (only !== undefined) return this.storedRow(only, globals, now);
+    if (only !== undefined) return this.storedRow(only, globals, now, work);
 
     const dirty = this.sessionList.dirtyCount();
 
     if (dirty > DIRTY_LIMIT)
-      return await this.liveSessions(scope, only, globals, now, "dirty_over_limit");
+      return await this.liveSessions(scope, only, globals, now, "dirty_over_limit", work);
 
     let mutated = false;
 
     if (dirty > 0) {
-      const pass = await this.beginPass(globals, true);
+      const pass = await this.beginPass(globals, true, work);
 
       await this.sessionList.rebuildDirty(
         this.sessionsVersion,
@@ -20951,7 +21008,7 @@ export class Agent extends DurableObject<Env> {
       mutated = pass.state.mutated;
 
       if (this.sessionList.dirtyCount() > 0) {
-        const live = await this.liveSessions(scope, only, globals, now, "dirty_race");
+        const live = await this.liveSessions(scope, only, globals, now, "dirty_race", work);
 
         return {
           ...live,
@@ -20963,6 +21020,8 @@ export class Agent extends DurableObject<Env> {
 
     const remote = await this.remoteSessionFacts();
     const served = this.sessionList.serve(scope, remote);
+
+    if (work) work.storedRowsSelected += served.entries.length;
 
     const sessions = assembleServed(served, globals.chief?.session);
     const cached = new Map<string, CachedPullSummary>();
@@ -20986,17 +21045,18 @@ export class Agent extends DurableObject<Env> {
     only: string,
     globals: ListGlobals,
     now: number,
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const conversationId = await this.conversationOf(only);
     const upto = this.sessionList.dirtySnapshot();
-    const pass = await this.beginPass(globals, true);
+    const pass = await this.beginPass(globals, true, work);
     const built = conversationId !== undefined && (await this.buildStoredRow(conversationId, pass));
 
     if (
       built &&
       !this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto)
     ) {
-      const live = await this.liveSessions("all", only, globals, now, "deep_link_race");
+      const live = await this.liveSessions("all", only, globals, now, "deep_link_race", work);
 
       return { ...live, mutated: live.mutated || pass.state.mutated };
     }
@@ -21165,7 +21225,7 @@ export class Agent extends DurableObject<Env> {
     return isLocalConversationId(id) ? (Number(id) as ConversationId) : undefined;
   }
 
-  private async beginPass(globals: ListGlobals, boundedAliases = false) {
+  private async beginPass(globals: ListGlobals, boundedAliases = false, work?: SessionListWork) {
     const state = { mutated: false };
 
     const pass: SessionRowContext = {
@@ -21184,6 +21244,7 @@ export class Agent extends DurableObject<Env> {
       backfill: !(await this.ctx.storage.get(PROMPTED_BACKFILL_KEY)),
       pending: (id) => this.pendingWork(id),
       state,
+      work,
     };
 
     return pass;
@@ -21195,6 +21256,8 @@ export class Agent extends DurableObject<Env> {
 
   private async buildStoredRow(conversationId: ConversationId, pass?: SessionRowContext) {
     const context = pass ?? (await this.beginPass(await this.listGlobals(), true));
+
+    if (context.work) context.work.sessionsEnumerated++;
 
     return (await buildSessionRow(context, conversationId)) ?? null;
   }
@@ -22578,9 +22641,18 @@ export class Agent extends DurableObject<Env> {
     return this.instructionAudience(id);
   }
 
-  private instructionRefused(code?: InstructionRefusalReason) {
+  private instructionRefused(
+    code?: InstructionRefusalReason,
+    diagnostics?: InstructionReadDiagnostics,
+  ) {
     const reason = Schema.is(InstructionRefusalReason)(code) ? code : "revision_or_rpc_failure";
-    console.warn(JSON.stringify({ event: "instruction_request_refused", reason }));
+
+    const storageRead =
+      reason === "storage_transient_exhausted" || reason === "storage_read_error"
+        ? diagnostics
+        : undefined;
+
+    console.warn(JSON.stringify({ event: "instruction_request_refused", reason, storageRead }));
   }
 
   private stageInstructionRefusal(task: number, refusal: PendingInstructionRefusal) {
@@ -22607,7 +22679,7 @@ export class Agent extends DurableObject<Env> {
           Predicate.isObject(outcome.result) &&
           Object.keys(outcome.result).length === 0
         )
-          this.instructionRefused(refusal.code);
+          this.instructionRefused(refusal.code, refusal.storageRead);
       } else if (
         refusal?.kind === "model_error" &&
         outcome.status === "failed" &&
@@ -22615,7 +22687,7 @@ export class Agent extends DurableObject<Env> {
         Predicate.hasProperty(outcome.error.detail, "reason") &&
         outcome.error.detail.reason === "model_error"
       ) {
-        this.instructionRefused(refusal.code);
+        this.instructionRefused(refusal.code, refusal.storageRead);
       }
     }
   }
@@ -22624,6 +22696,7 @@ export class Agent extends DurableObject<Env> {
     purpose: "summary" | "deferred",
     code?: InstructionRefusalReason,
     detail = INSTRUCTIONS_UNAVAILABLE,
+    storageRead?: InstructionReadDiagnostics,
   ) {
     const task = this.instructionPhase.getStore();
 
@@ -22632,6 +22705,7 @@ export class Agent extends DurableObject<Env> {
         kind: "model_error",
         code: code ?? "revision_or_rpc_failure",
         detail: purpose === "summary" ? `Summarization failed: ${detail}` : detail,
+        storageRead,
       });
 
     return detail;
@@ -22659,16 +22733,16 @@ export class Agent extends DurableObject<Env> {
     messages: readonly Message[],
     audience: Audience,
     context: Context,
-    refuse: (code: InstructionRefusalReason) => void,
+    refuse: (code: InstructionRefusalReason, diagnostics?: InstructionReadDiagnostics) => void,
   ) {
-    const { sections: files, refusalReason } = await instructionFiles(
-      this.env,
-      audience,
-      context.abortSignal,
-    );
+    const {
+      sections: files,
+      refusalReason,
+      storageRead,
+    } = await instructionFiles(this.env, audience, context.abortSignal);
 
     if (refusalReason !== undefined) {
-      refuse(refusalReason);
+      refuse(refusalReason, storageRead);
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
@@ -23136,7 +23210,7 @@ export class Agent extends DurableObject<Env> {
     const stale = "Context changed; the previous model result was discarded.";
 
     try {
-      const [epoch, { sections: files, refusalReason }] = await Promise.all([
+      const [epoch, { sections: files, refusalReason, storageRead }] = await Promise.all([
         this.settleInstructionReset(id, BACKGROUND_CONTEXT),
         this.instructionAudience(id).then((audience) =>
           instructionFiles(this.env, audience, signal),
@@ -23145,7 +23219,8 @@ export class Agent extends DurableObject<Env> {
 
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
-      if (refusalReason !== undefined) return this.declineInstructionFence(purpose, refusalReason);
+      if (refusalReason !== undefined)
+        return this.declineInstructionFence(purpose, refusalReason, undefined, storageRead);
 
       if (
         provider?.sessionId !== session ||
@@ -24419,9 +24494,9 @@ export class Agent extends DurableObject<Env> {
       const where = spawned ? "its parent session's Workers menu" : "Settings > Models";
 
       const autoFallback = meta?.autoFallback ?? defaults.autoFallback ?? DEFAULT_AUTO_FALLBACK;
-      let configured = agent.model?.modelId ?? DEFAULT_OPENAI_MODEL;
+      let configured = canonicalModel(agent.model?.modelId ?? DEFAULT_OPENAI_MODEL);
 
-      const state = meta?.fallback;
+      const state = resolveFallback(meta?.fallback);
 
       const unusable =
         state?.to === configured ? modelUnavailable(configured, connected, goModels) : undefined;
@@ -24450,7 +24525,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("error" in start) return { error: start.error };
 
-      if (start.fallback)
+      if (start.fallback) {
         yield* this.enterFallback(
           conversation.id,
           fallbackStart(
@@ -24462,6 +24537,7 @@ export class Agent extends DurableObject<Env> {
           ),
           fallbackEffort(start.model, choice?.thinkingLevel),
         );
+      }
 
       return { started: true as const };
     });
@@ -25056,7 +25132,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   override async fetch(request: Request) {
-    return this.rows.scope("websocket", () => this.acceptSocket(request));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scope("websocket", () => this.acceptSocket(request, handlerEntryAtMs));
   }
 
   private readonly pendingSocketUpgrades = new Map<string, { count: number }>();
@@ -25090,7 +25168,7 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private async acceptSocket(request: Request) {
+  private async acceptSocket(request: Request, handlerEntryAtMs: number) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
@@ -25109,8 +25187,13 @@ export class Agent extends DurableObject<Env> {
 
     if (Option.isNone(conversation)) return new Response("Session not found", { status: 404 });
 
+    const signInStartedAt = Date.now();
+
     return this.openSignedSocket(sid, () =>
-      this.acceptStream(request, id, sid, conversation.value),
+      this.acceptStream(request, id, sid, conversation.value, {
+        handlerEntryAtMs,
+        upgradeSignInIoMs: sid === undefined ? 0 : Math.max(0, Date.now() - signInStartedAt),
+      }),
     );
   }
 
@@ -25119,6 +25202,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     sid: string | undefined,
     conversation: StreamConversation,
+    opened: StreamOpen,
   ) {
     const { 0: client, 1: server } = new WebSocketPair();
 
@@ -25132,7 +25216,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     try {
-      await this.stream(server, conversation);
+      await this.stream(server, conversation, opened);
     } catch (error) {
       closeSocket(server, 1011, "Session stream ended");
       throw error;
@@ -25143,14 +25227,26 @@ export class Agent extends DurableObject<Env> {
 
   readonly streams = new Map<WebSocket, () => void>();
 
-  private async stream(socket: WebSocket, conversation: StreamConversation) {
+  private readonly streamViews = new Map<ConversationId, number>();
+
+  private async stream(socket: WebSocket, conversation: StreamConversation, opened?: StreamOpen) {
+    const existingStreamView = this.streamViews.has(conversation.id);
     const view = await conversation.watch(BACKGROUND_CONTEXT, await promptWindow(conversation));
+
+    this.streamViews.set(conversation.id, (this.streamViews.get(conversation.id) ?? 0) + 1);
+
     let stopped = false;
 
     const stop = () => {
       if (stopped) return;
       stopped = true;
       this.streams.delete(socket);
+
+      const watching = this.streamViews.get(conversation.id) ?? 0;
+
+      if (watching > 1) this.streamViews.set(conversation.id, watching - 1);
+      else this.streamViews.delete(conversation.id);
+
       this.ctx.waitUntil(view.stop());
     };
 
@@ -25160,12 +25256,36 @@ export class Agent extends DurableObject<Env> {
       closeSocket(socket, 1011, "Session stream ended");
     };
 
-    const send = async (value: ConversationView) => {
+    const send = async (value: ConversationView, first?: StreamOpen) => {
       const text = await Effect.runPromise(
         this.serializeTranscript(await this.withQueueOwners(conversation.id, value)),
       );
 
-      if (!stopped) this.signIns.send([socket], text);
+      if (stopped) return;
+
+      if (first === undefined) this.signIns.send([socket], text);
+      else {
+        const entries = value.entries.length;
+
+        this.signIns.send([socket], text, {
+          onSent: (frameSignInIoMs) => {
+            if (stopped) return;
+
+            const at = Date.now();
+
+            console.info("session_stream_first_frame", {
+              event: "session_stream_first_frame",
+              ...first,
+              upgradeToFirstFrameIoMs: Math.max(0, at - first.handlerEntryAtMs),
+              frameSignInIoMs,
+              entries,
+              bytes: Buffer.byteLength(text),
+              existingStreamView,
+              ...this.instanceMarker(at),
+            });
+          },
+        });
+      }
     };
 
     this.streams.get(socket)?.();
@@ -25173,7 +25293,7 @@ export class Agent extends DurableObject<Env> {
     void view.closed.then(fail);
 
     try {
-      await send(view.value);
+      await send(view.value, opened);
       view.start(async (change) => {
         if (change.kind !== "value") {
           fail();
