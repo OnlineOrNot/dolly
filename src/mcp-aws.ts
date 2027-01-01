@@ -36,7 +36,7 @@ function tokenError(status: number, errorType: string | null) {
   return `AWS Sign-In did not issue an access token (HTTP ${status}).`;
 }
 
-const RETRY_MS = 5_000;
+export const RETRY_MS = 5_000;
 
 function retryAfter(value: string | null) {
   if (value === null) return RETRY_MS;

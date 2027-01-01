@@ -3577,3 +3577,108 @@ it("honors bounded Retry-After on AWS renewal while the last token is still usab
     vi.useRealTimers();
   }
 });
+
+it.each([false, true])(
+  "limits persistent AWS 401s to one renewal (cold catalog rejection: %s)",
+  async (cold) => {
+    let mints = 0;
+    let calls = 0;
+    let rejected = false;
+    const endpoint = mcpEndpoint([]);
+
+    network({
+      [`POST ${AWS_SIGN_IN}`]: () => awsToken(`fixture-token-${++mints}`),
+      [`POST ${AWS_MCP}`]: async (url, init, request) => {
+        const body = await request.clone().text();
+
+        if (rejected && cold && body.includes('"tools/list"'))
+          return new Response(null, { status: 401 });
+
+        if (body.includes('"tools/call"')) {
+          calls++;
+
+          if (rejected) return new Response(null, { status: 401 });
+        }
+
+        return endpoint(url, init, request);
+      },
+      [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+    });
+
+    expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(
+      200,
+    );
+    expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+    const owner = env.AGENT.getByName("owner");
+
+    const run = () =>
+      runInDurableObject(owner, (agent) =>
+        agent["mcp"].execute('return await callTool("aws", "create_issue", { title: "Fixture" })'),
+      );
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+
+    try {
+      const now = Date.now();
+
+      rejected = true;
+      expect(resultText(await run())).toContain("HTTP 401");
+      expect(mints).toBe(cold ? 2 : 1);
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(calls).toBe(cold ? 1 : 2);
+      expect(mints).toBe(2);
+
+      rejected = false;
+      vi.setSystemTime(now + 6_000);
+      expect(resultText(await run())).toContain("Created");
+      expect(mints).toBe(3);
+
+      rejected = true;
+      expect(resultText(await run())).toContain("HTTP 401");
+      expect(mints).toBe(3);
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(mints).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not terminate an AWS status probe with the bearer rejected by tools/list", async () => {
+  let deny = false;
+  const endpoint = mcpEndpoint([]);
+
+  const seen = network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken("fixture-aws-probe"),
+    [`POST ${AWS_MCP}`]: async (url, init, request) => {
+      const message = Schema.decodeUnknownSync(Schema.fromJsonString(RpcRequest))(
+        await request.clone().text(),
+      );
+
+      if (deny && message.method === "tools/list") return new Response(null, { status: 401 });
+
+      return endpoint(url, init, request);
+    },
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+  const deletes = () => seen.filter(({ method }) => method === "DELETE");
+
+  await expect.poll(() => deletes().length).toBe(1);
+  expect(deletes()[0].headers.get("mcp-session-id")).toBe("session-1");
+  deny = true;
+
+  expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+    mcpServers: [{ status: "needs-auth", detail: expect.stringContaining("HTTP 401") }],
+  });
+  expect(
+    seen
+      .filter(({ body }) => body.includes('"tools/list"'))
+      .at(-1)
+      ?.headers.get("mcp-session-id"),
+  ).toBe("session-1");
+  expect(deletes()).toHaveLength(1);
+});
