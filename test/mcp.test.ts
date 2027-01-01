@@ -3358,12 +3358,35 @@ it("does not follow AWS MCP redirects or call it anonymously after renewal fails
   ).toBeUndefined();
 });
 
-it("coalesces concurrent AWS renewals within the owner", async () => {
+it("coalesces concurrent AWS bearer rejections and ignores stale or mismatched reports", async () => {
   let mints = 0;
   network({
     [`POST ${AWS_SIGN_IN}`]: () => awsToken(`fixture-token-${++mints}`),
     [`POST ${AWS_MCP}`]: mcpEndpoint([]),
     [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  const otherBinding = {
+    serverId: "linear-1",
+    epoch: 0,
+    serverUrl: `${LINEAR}/mcp`,
+    rejectedToken: "fixture-oauth-token",
+  };
+
+  await saveOwnerMcp({
+    servers: { linear: { id: otherBinding.serverId, type: "http", url: otherBinding.serverUrl } },
+    auth: {
+      serverId: otherBinding.serverId,
+      epoch: otherBinding.epoch,
+      serverUrl: otherBinding.serverUrl,
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${LINEAR}/authorize`, token: `${LINEAR}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: { accessToken: otherBinding.rejectedToken },
+        updatedAt: new Date().toISOString(),
+      },
+    },
   });
 
   expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
@@ -3374,24 +3397,42 @@ it("coalesces concurrent AWS renewals within the owner", async () => {
     const auth = await state.storage.get<McpServerAuth>("mcp:aws-auth:aws");
 
     if (!auth?.shared) throw new Error("AWS token not stored");
-    const now = Date.now();
-    auth.shared.updatedAt = new Date(now - 3_420_000).toISOString();
-    auth.shared.tokens.expiresAt = now + 180_000;
-    await state.storage.put("mcp:aws-auth:aws", auth);
 
-    const binding = { serverId: auth.serverId, epoch: auth.epoch, serverUrl: auth.serverUrl };
+    const binding = {
+      serverId: auth.serverId,
+      epoch: auth.epoch,
+      serverUrl: auth.serverUrl,
+      rejectedToken: auth.shared.tokens.accessToken,
+    };
 
-    return await Promise.all([
-      agent["mcp"].refreshBorrowed("aws", binding),
-      agent["mcp"].refreshBorrowed("aws", binding),
-      agent.mcpConnections(true),
+    const mcp = agent["mcp"];
+
+    for (const bad of [
+      { epoch: binding.epoch + 1 },
+      { serverId: "different-server" },
+      { serverUrl: "https://different.example/mcp" },
+    ]) {
+      expect(await mcp.refreshBorrowed("aws", { ...binding, ...bad })).toBeUndefined();
+    }
+
+    expect(await mcp.refreshBorrowed("aws", otherBinding)).toBeUndefined();
+    expect(await mcp.refreshBorrowed("linear", otherBinding)).toMatchObject({
+      tokens: { accessToken: otherBinding.rejectedToken },
+    });
+    expect(mints).toBe(1);
+
+    const joined = await Promise.all([
+      mcp.refreshBorrowed("aws", binding),
+      mcp.refreshBorrowed("aws", binding),
     ]);
+
+    return [...joined, await mcp.refreshBorrowed("aws", binding)];
   });
 
   expect(mints).toBe(2);
   expect(borrows[0]).toEqual(borrows[1]);
   expect(borrows[0]).toMatchObject({ tokens: { accessToken: "fixture-token-2" } });
-  expect(borrows[2]).toMatchObject({ mcpServers: [{ name: "aws", status: "connected" }] });
+  expect(borrows[2]).toEqual(borrows[0]);
 });
 
 it("keeps AWS MCP signed out after a failed first mint even when its public endpoint works", async () => {
@@ -3476,15 +3517,19 @@ it("renews on the next AWS call after a 401 without replaying the rejected call"
   expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
   const owner = env.AGENT.getByName("owner");
 
-  const run = () =>
-    runInDurableObject(owner, (agent) =>
-      agent["mcp"].execute('return await tools.aws.create_issue({ title: "Fixture" })'),
-    );
+  const issue = 'await tools.aws.create_issue({ title: "Fixture" })';
+  const run = (code: string) => runInDurableObject(owner, (agent) => agent["mcp"].execute(code));
 
-  expect(resultText(await run())).toContain("HTTP 401");
+  const first = await run(`
+    try { ${issue}; } catch (error) { console.log(error.message); }
+    return ${issue};
+  `);
+
+  expect(resultText(first)).toContain("HTTP 401");
+  expect(resultText(first)).toContain("No valid AWS access token");
   expect(calls).toBe(1);
   expect(mints).toBe(1);
-  expect(resultText(await run())).toContain("Created");
+  expect(resultText(await run(`return ${issue};`))).toContain("Created");
   expect(calls).toBe(2);
   expect(mints).toBe(2);
 });

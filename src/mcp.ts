@@ -1133,18 +1133,28 @@ export class McpConnections {
   }
 
   async refreshBorrowed(name: string, binding: McpServerBinding): Promise<McpGrant | undefined> {
-    const { auth } = await this.current(name);
+    const { entry, auth } = await this.current(name);
 
     if (auth === undefined || !sameServer(auth, binding)) return undefined;
+    const grant = auth.shared;
+
+    if (entry?.aws && binding.rejectedToken && grant) {
+      if (grant.tokens.accessToken === binding.rejectedToken) {
+        this.rejected.set(name, binding.rejectedToken);
+        this.statusCache = null;
+      } else if (!isExpired(grant) && grant.tokens.accessToken !== this.rejected.get(name)) {
+        return borrowableGrant(grant);
+      }
+    }
 
     await this.refresh(name);
     const { auth: fresh } = await this.current(name);
 
     if (fresh === undefined || !sameServer(fresh, binding)) return undefined;
-    const grant = fresh.shared;
+    const renewed = fresh.shared;
 
-    return grant && !isExpired(grant) && grant.tokens.accessToken !== this.rejected.get(name)
-      ? borrowableGrant(grant)
+    return renewed && !isExpired(renewed) && renewed.tokens.accessToken !== this.rejected.get(name)
+      ? borrowableGrant(renewed)
       : undefined;
   }
 
@@ -1231,9 +1241,19 @@ export class McpConnections {
   private async open(name: string, entry: McpServerEntry, headers: Record<string, string>) {
     const key = `${entry.id}:${epochOf(entry)}:${entry.url}`;
 
+    let rejected = false;
+
+    const usesRejectedToken = () => {
+      const token = this.rejected.get(name);
+
+      return rejected || (token !== undefined && headers.Authorization === `Bearer ${token}`);
+    };
+
     const onError = async (error: McpHttpError) => {
-      if (entry.aws && error.status === 401)
+      if (entry.aws && error.status === 401) {
+        rejected = true;
         await this.rejectAws(name, entry, headers.Authorization);
+      }
     };
 
     try {
@@ -1250,6 +1270,8 @@ export class McpConnections {
       if (!entry.aws) return session;
 
       const watch = async <T>(run: () => Promise<T>) => {
+        if (usesRejectedToken()) throw new AwsGrantError(AWS_GRANT_MISSING);
+
         try {
           return await run();
         } catch (error) {
@@ -1260,6 +1282,7 @@ export class McpConnections {
 
       return {
         ...session,
+        close: () => session.close(!usesRejectedToken()),
         listTools: (...args: Parameters<McpSession["listTools"]>) =>
           watch(() => session.listTools(...args)),
         callTool: (...args: Parameters<McpSession["callTool"]>) =>

@@ -158,7 +158,7 @@ export interface McpSession {
     args: JsonObject,
     definition?: { inputSchema?: JsonObject },
   ): Promise<typeof CallToolResult.Type>;
-  close(): void;
+  close(terminate?: boolean): void;
 }
 
 function newClient() {
@@ -348,8 +348,8 @@ export async function openMcpSession(
       return decoded.value;
     },
 
-    close() {
-      void (transport.sessionId ? transport.terminateSession() : Promise.resolve())
+    close(terminate = true) {
+      void (terminate && transport.sessionId ? transport.terminateSession() : Promise.resolve())
         .catch(() => {})
         .finally(() => void client.close().catch(() => {}));
     },

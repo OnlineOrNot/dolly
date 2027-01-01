@@ -3442,3 +3442,76 @@ it("renews near-expiry AWS access in the owner for a child call, without lending
   for (const value of [firstAccess, renewed, ...Object.values(credentials)])
     expect(outward).not.toContain(value);
 }, 20_000);
+
+it("renews a rejected AWS bearer through the owner on the child's next call without replaying", async () => {
+  const url = "https://aws-mcp.us-west-2.api.aws/mcp";
+  const calls: { method: string; authorization: string | null }[] = [];
+  const toolTokens: (string | null)[] = [];
+  let mints = 0;
+
+  const reply = () =>
+    toolCall("mcp", { code: 'return await tools.aws.create_issue({ title: "Fixture" })' }, "aws");
+
+  const { prompts, handler } = model([
+    reply,
+    () => answer("First AWS attempt finished"),
+    reply,
+    () => answer("Second AWS attempt finished"),
+  ]);
+
+  const endpoint = mcpServer(calls);
+
+  network({
+    [`POST ${url}`]: async (request) => {
+      const message = Schema.decodeUnknownSync(Schema.fromJsonString(RpcRequest))(
+        await request.clone().text(),
+      );
+
+      if (message.method === "tools/call") {
+        const authorization = request.headers.get("authorization");
+
+        toolTokens.push(authorization);
+
+        if (authorization === "Bearer fixture-aws-access-1")
+          return new Response(null, { status: 401 });
+      }
+
+      return endpoint(request);
+    },
+    "POST https://us-west-2.oauth.signin.aws/v1/token": () =>
+      Response.json({
+        access_token: `fixture-aws-access-${++mints}`,
+        token_type: "Bearer",
+        expires_in: 3600,
+      }),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  expect(await owner().mcpAdd({ name: "aws", url })).toEqual({ ok: true });
+  expect(
+    await owner().mcpAwsCredentials("aws", {
+      accessKeyId: "TESTAWSMCP0000000002",
+      secretAccessKey: "worker-aws-mcp-fixture-key",
+    }),
+  ).toEqual({ ok: true });
+  const { publicId, stub } = spawned();
+
+  await adopt(stub, publicId);
+  await stub.prompt(publicId, "First call", crypto.randomUUID());
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("First AWS attempt finished");
+  expect(prompts[1]).toContain("HTTP 401");
+  expect(toolTokens).toEqual(["Bearer fixture-aws-access-1"]);
+  expect(mints).toBe(1);
+
+  await stub.prompt(publicId, "Second call", crypto.randomUUID());
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("Second AWS attempt finished");
+  expect(prompts[3].includes("Created the issue")).toBe(true);
+  expect(toolTokens).toEqual(["Bearer fixture-aws-access-1", "Bearer fixture-aws-access-2"]);
+  expect(mints).toBe(2);
+  expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(1);
+}, 20_000);
