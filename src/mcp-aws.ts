@@ -1,6 +1,7 @@
 import { AwsClient } from "aws4fetch";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { awsMcpRegion } from "./mcp-aws-endpoint";
 
 export const AwsMcpCredentials = Schema.Struct({
   accessKeyId: Schema.Trim.check(Schema.isPattern(/^[A-Z0-9]{16,128}$/)),
@@ -9,10 +10,6 @@ export const AwsMcpCredentials = Schema.Struct({
 });
 
 export type AwsMcpCredentials = typeof AwsMcpCredentials.Type;
-
-export function awsMcpRegion(url: string) {
-  return /^https:\/\/aws-mcp\.([a-z]{2}(?:-[a-z]+)+-[1-9]\d*)\.api\.aws\/mcp$/.exec(url)?.[1];
-}
 
 const Token = Schema.fromJsonString(
   Schema.Struct({
@@ -39,10 +36,22 @@ function tokenError(status: number, errorType: string | null) {
   return `AWS Sign-In did not issue an access token (HTTP ${status}).`;
 }
 
+const RETRY_MS = 5_000;
+
+function retryAfter(value: string | null) {
+  if (value === null) return RETRY_MS;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+
+  return Number.isFinite(ms) ? Math.min(60_000, Math.max(RETRY_MS, ms)) : RETRY_MS;
+}
+
 export async function mintAwsMcpToken(
   url: string,
   credentials: AwsMcpCredentials,
-): Promise<{ accessToken: string; expiresAt: number; updatedAt: string } | { error: string }> {
+): Promise<
+  | { accessToken: string; expiresAt: number; updatedAt: string }
+  | { error: string; retryMs?: number }
+> {
   const region = awsMcpRegion(url);
 
   if (!region) return { error: "AWS credentials require an HTTPS AWS MCP server URL." };
@@ -72,7 +81,12 @@ export async function mintAwsMcpToken(
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
 
-      return { error: tokenError(response.status, response.headers.get("x-amzn-errortype")) };
+      return {
+        error: tokenError(response.status, response.headers.get("x-amzn-errortype")),
+        ...((response.status === 429 || response.status >= 500) && {
+          retryMs: retryAfter(response.headers.get("retry-after")),
+        }),
+      };
     }
 
     const token = Schema.decodeUnknownOption(Token)(await response.text());
@@ -81,15 +95,20 @@ export async function mintAwsMcpToken(
       return { error: "AWS Sign-In returned an invalid access token response." };
     const expiresAt = started + token.value.expires_in * 1000;
 
-    if (expiresAt <= Date.now())
+    const received = Date.now();
+
+    if (expiresAt <= received)
       return { error: "The access token expired before AWS Sign-In finished." };
 
     return {
       accessToken: token.value.access_token,
       expiresAt,
-      updatedAt: new Date(started).toISOString(),
+      updatedAt: new Date(received).toISOString(),
     };
   } catch {
-    return { error: "Could not request an access token from AWS Sign-In. Try again." };
+    return {
+      error: "Could not request an access token from AWS Sign-In. Try again.",
+      retryMs: RETRY_MS,
+    };
   }
 }

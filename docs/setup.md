@@ -258,6 +258,8 @@ For [AWS MCP Server](https://docs.aws.amazon.com/signin/latest/userguide/aws-mcp
 
 Grant the IAM identity `signin:CreateOAuth2Token` on `arn:aws:signin:*:*:service-principal/aws-mcp.amazonaws.com`. The identity's AWS permissions determine what the tools can do; Dolly does not make them read-only.
 
+If you roll back to a version without AWS credential support, the connection becomes unauthenticated. Remove the connection before rolling back to delete its stored keys.
+
 ### Review new pull requests
 
 Automatic reviews are an automation, after Open Session's `github-pr-review` recipe.

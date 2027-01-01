@@ -8,6 +8,7 @@ import {
   TrashIcon,
 } from "@heroicons/react/24/outline";
 import { request } from "../lib/api";
+import { awsMcpRegion } from "../../../src/mcp-aws-endpoint";
 import { Input, Modal, Textarea } from "./ui";
 
 const McpConnection = Schema.Struct({
@@ -676,7 +677,6 @@ const SHARED_HOSTS = [
 ];
 
 const KNOWN_ORIGIN_NAMES = new Map([
-  ["https://aws-mcp.us-east-1.api.aws", "aws"],
   ["https://mcp.vercel.com", "vercel"],
   ["https://api.getvero.com", "vero"],
   ["https://api.oneleet.com", "oneleet"],
@@ -689,6 +689,8 @@ export function nameFromUrl(value: string) {
 
   try {
     const parsed = new URL(value.trim());
+
+    if (awsMcpRegion(parsed.href)) return "aws";
     const known = KNOWN_ORIGIN_NAMES.get(parsed.origin);
 
     if (known) return known;
@@ -718,6 +720,14 @@ export function nameFromUrl(value: string) {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 41);
+}
+
+function isAwsEndpoint(value: string) {
+  try {
+    return awsMcpRegion(new URL(value.trim()).href) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 function AddMcpForm({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
@@ -791,7 +801,7 @@ function AddMcpForm({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
         placeholder="Authorization: Bearer <api-key>"
       />
       <p className="field-help">
-        {nameFromUrl(url) === "aws" && url.trim().startsWith("https://aws-mcp.")
+        {isAwsEndpoint(url)
           ? "For AWS credentials, leave headers blank, then choose Connect with AWS credentials from the row's menu."
           : "Leave headers blank for servers that sign in with OAuth, then choose Connect from the row's menu. Local stdio servers aren't supported: dolly runs in a Worker."}
       </p>

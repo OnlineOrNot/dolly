@@ -3394,17 +3394,19 @@ it("renews near-expiry AWS access in the owner for a child call, without lending
   expect(await owner().mcpAdd({ name: "aws", url })).toEqual({ ok: true });
   expect(await owner().mcpAwsCredentials("aws", credentials)).toEqual({ ok: true });
 
+  expect(calls.some((call) => call.authorization === `Bearer ${firstAccess}`)).toBe(true);
+  calls.length = 0;
   const { publicId, name, stub } = spawned();
 
   await adopt(stub, publicId);
   await runInDurableObject(owner(), async (_, state) => {
-    const auth = await state.storage.get<McpServerAuth>("mcp:auth:aws");
+    const auth = await state.storage.get<McpServerAuth>("mcp:aws-auth:aws");
 
     if (!auth?.shared) throw new Error("AWS token not stored");
     const now = Date.now();
     auth.shared.updatedAt = new Date(now - 3_420_000).toISOString();
     auth.shared.tokens.expiresAt = now + 180_000;
-    await state.storage.put("mcp:auth:aws", auth);
+    await state.storage.put("mcp:aws-auth:aws", auth);
   });
 
   const copy = await owner().ownerMcp(publicId);

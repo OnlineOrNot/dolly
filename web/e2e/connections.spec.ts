@@ -204,6 +204,11 @@ test("connects and replaces AWS credentials without ever prefilling the saved va
   });
 
   await page.goto("/settings/connections");
+  await page.getByRole("button", { name: "Add MCP server" }).click();
+  await page.getByLabel("URL").fill("HTTPS://AWS-MCP.EU-WEST-1.API.AWS/mcp");
+  await expect(page.getByLabel("Name")).toHaveValue("aws");
+  await expect(page.getByText(/For AWS credentials, leave headers blank/)).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Manage aws" }).click();
   await page.getByRole("menuitem", { name: "Connect with AWS credentials" }).click();
   const dialog = page.getByRole("dialog", { name: "Connect with AWS credentials" });
