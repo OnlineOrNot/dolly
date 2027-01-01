@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { rpc } from "./operations";
 import { AddMcpServer, MCP_NAME, McpTokenInput, mcpDisplayName } from "./mcp";
+import { AwsMcpCredentials } from "./mcp-aws";
 import type { Env } from "./env";
 
 export const mcpRoutes = new Hono<{ Bindings: Env }>();
@@ -98,6 +99,25 @@ mcpRoutes.delete("/api/connections/mcp/:name/oauth", async (c) => {
       rpc("mcp.oauth.disconnect", async () => await owner(c).mcpOauthDisconnect(name)),
     ),
   );
+});
+
+mcpRoutes.post("/api/connections/mcp/:name/aws", async (c) => {
+  const name = serverName(c);
+
+  if (!name) return c.json({ error: "Unknown server" }, 404);
+  const parsed = await body(c, AwsMcpCredentials);
+
+  if (Option.isNone(parsed))
+    return c.json(
+      { error: "Expected an AWS access key ID, secret access key and optional session token" },
+      400,
+    );
+
+  const result = await Effect.runPromise(
+    rpc("mcp.aws-credentials", async () => await owner(c).mcpAwsCredentials(name, parsed.value)),
+  );
+
+  return c.json(result, "error" in result ? 400 : 200);
 });
 
 mcpRoutes.post("/api/connections/mcp/:name/token", async (c) => {

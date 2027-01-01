@@ -32,6 +32,8 @@ function redactAssignments(text: string) {
 export const OAUTH_FIELD =
   /^(?:access_token|refresh_token|id_token|code_verifier|device_auth_id|user_code|authorization_code)$/i;
 
+const AWS_FIELD = /^(?:aws_)?(?:access_?key_?id|secret_?access_?key|session_?token)$/i;
+
 const CREDENTIAL_KEY = /secret|password|passwd|token$|api_?key|access_?key|private_?key/i;
 
 export function redact(text: string, secrets: readonly string[] = []): string {
@@ -52,6 +54,10 @@ export function redact(text: string, secrets: readonly string[] = []): string {
       /((?:access_token|refresh_token|id_token|code_verifier|device_auth_id|user_code|authorization_code)["'\\\s]*[:=]["'\\\s]*)([^"'\\\s,}]+)/gi,
       "$1[redacted]",
     )
+    .replace(
+      /((?:aws_)?(?:access_?key_?id|secret_?access_?key|session_?token)["'\\\s]*[:=]["'\\\s]*)([^"'\\\s,}]+)/gi,
+      "$1[redacted]",
+    )
     .replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
 
   safe = redactAssignments(safe);
@@ -67,7 +73,8 @@ export function redactedJson(value: Schema.Json, secrets: readonly string[] = []
   return JSON.stringify(value, (key, item) => {
     if (!Predicate.isString(item)) return item;
 
-    if (OAUTH_FIELD.test(key) || CREDENTIAL_KEY.test(key)) return "[redacted]";
+    if (OAUTH_FIELD.test(key) || AWS_FIELD.test(key) || CREDENTIAL_KEY.test(key))
+      return "[redacted]";
 
     return redact(item, secrets);
   });

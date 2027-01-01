@@ -38,6 +38,7 @@
     "@earendil-works/pi-schema": "1.5.2",
     "@modelcontextprotocol/client": "2.4.0",
     "@opencode/codemode": "2.3.2",
+    "aws4fetch": "1.0.20",
     "effect": "4.1.4",
     "hono": "4.13.18"
   },

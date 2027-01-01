@@ -205,6 +205,9 @@ importers:
       '@opencode/codemode':
         specifier: 2.3.2
         version: 2.3.2
+      aws4fetch:
+        specifier: 1.0.20
+        version: 1.0.20
       effect:
         specifier: 4.1.4
         version: 4.1.4

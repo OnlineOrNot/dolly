@@ -107,8 +107,11 @@ function bounded(response: Response, overflow: () => void) {
   });
 }
 
-function guardedFetch(overflow: () => void) {
+function guardedFetch(overflow: () => void, pinnedUrl?: string) {
   return async (input: string | URL, init?: RequestInit) => {
+    if (pinnedUrl && new URL(input).href !== pinnedUrl)
+      throw new Error("The AWS MCP request did not target its configured endpoint");
+
     if ((init?.method ?? "GET").toUpperCase() === "GET")
       return new Response(null, { status: 405, statusText: "Method Not Allowed" });
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -119,6 +122,11 @@ function guardedFetch(overflow: () => void) {
       redirect: "manual",
       signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
     });
+
+    if (pinnedUrl && response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("The AWS MCP server redirected the request; Dolly did not follow it");
+    }
 
     return bounded(response, overflow);
   };
@@ -164,16 +172,24 @@ function newClient() {
   );
 }
 
-async function connect(url: string, headers: Record<string, string>, prior?: PriorDiscovery) {
+async function connect(
+  url: string,
+  headers: Record<string, string>,
+  prior?: PriorDiscovery,
+  pinEndpoint?: boolean,
+) {
   const state = { overflowed: false };
   const client = newClient();
 
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers, redirect: "manual" },
-    fetch: guardedFetch(() => {
-      state.overflowed = true;
-      void client.close().catch(() => {});
-    }),
+    fetch: guardedFetch(
+      () => {
+        state.overflowed = true;
+        void client.close().catch(() => {});
+      },
+      pinEndpoint ? url : undefined,
+    ),
 
     redirectPolicy: "follow",
 
@@ -223,14 +239,15 @@ export async function openMcpSession(
   headers: Record<string, string>,
   prior?: PriorDiscovery,
   forget?: () => void,
+  pinEndpoint?: boolean,
 ): Promise<McpSession> {
   let opened: Awaited<ReturnType<typeof connect>>;
 
   try {
-    opened = await connect(url, headers, prior).catch(async (error) => {
-      if (prior) return connect(url, headers);
+    opened = await connect(url, headers, prior, pinEndpoint).catch(async (error) => {
+      if (prior) return connect(url, headers, undefined, pinEndpoint);
 
-      if (retryAsLegacy(error)) return connect(url, headers, { kind: "legacy" });
+      if (retryAsLegacy(error)) return connect(url, headers, { kind: "legacy" }, pinEndpoint);
       throw error;
     });
   } catch (error) {

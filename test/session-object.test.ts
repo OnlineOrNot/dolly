@@ -1,3 +1,4 @@
+import type { McpServerAuth } from "../src/mcp";
 import { createPrivateKey } from "node:crypto";
 import { env } from "cloudflare:workers";
 import {
@@ -3357,3 +3358,85 @@ it("narrows a grandchild's scope to its root's run, and refuses a refresh outsid
     }),
   ).toBeUndefined();
 }, 60_000);
+
+it("renews near-expiry AWS access in the owner for a child call, without lending the IAM keys", async () => {
+  const url = "https://aws-mcp.us-west-2.api.aws/mcp";
+  const mintUrl = "https://us-west-2.oauth.signin.aws/v1/token?x-amz-client-auth-method=iam";
+
+  const credentials = {
+    accessKeyId: "TESTAWSMCP0000000002",
+    secretAccessKey: "worker-aws-mcp-fixture-key",
+  };
+
+  const firstAccess = "worker-aws-first-access";
+  const renewed = "worker-aws-renewed-access";
+  const calls: { method: string; authorization: string | null }[] = [];
+  let requests = 0;
+
+  const { prompts, handler } = model([
+    () =>
+      toolCall("mcp", { code: 'return await tools.aws.create_issue({ title: "Fixture" })' }, "aws"),
+    () => answer("AWS tool called"),
+  ]);
+
+  const seen = network({
+    [`POST ${url}`]: mcpServer(calls, () => `used ${renewed}`),
+    "POST https://us-west-2.oauth.signin.aws/v1/token": () =>
+      Response.json({
+        access_token: ++requests === 1 ? firstAccess : renewed,
+        token_type: "Bearer",
+        expires_in: 3600,
+      }),
+    "POST https://api.openai.com/*": handler,
+    "POST https://chatgpt.com/*": handler,
+  });
+
+  expect(await owner().mcpAdd({ name: "aws", url })).toEqual({ ok: true });
+  expect(await owner().mcpAwsCredentials("aws", credentials)).toEqual({ ok: true });
+
+  const { publicId, name, stub } = spawned();
+
+  await adopt(stub, publicId);
+  await runInDurableObject(owner(), async (_, state) => {
+    const auth = await state.storage.get<McpServerAuth>("mcp:auth:aws");
+
+    if (!auth?.shared) throw new Error("AWS token not stored");
+    const now = Date.now();
+    auth.shared.updatedAt = new Date(now - 3_420_000).toISOString();
+    auth.shared.tokens.expiresAt = now + 180_000;
+    await state.storage.put("mcp:auth:aws", auth);
+  });
+
+  const copy = await owner().ownerMcp(publicId);
+
+  expect(copy.scope).toEqual({});
+  expect(copy.auth.aws.shared).toMatchObject({
+    tokens: { accessToken: firstAccess },
+    refreshable: true,
+  });
+  expect(JSON.stringify(copy)).not.toContain(credentials.secretAccessKey);
+  expect(JSON.stringify(copy)).not.toContain(credentials.accessKeyId);
+  expect(await owner().ownerSecrets()).not.toContain(credentials.secretAccessKey);
+
+  await stub.prompt(publicId, "Use AWS", crypto.randomUUID());
+  await expect
+    .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
+    .toContain("AWS tool called");
+  expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(1);
+
+  expect(requests).toBe(2);
+  expect(seen.filter((request) => request.url === mintUrl)).toHaveLength(2);
+  expect(new Set(calls.map((call) => call.authorization))).toEqual(new Set([`Bearer ${renewed}`]));
+  expect(calls.some((call) => call.method === "tools/call")).toBe(true);
+  expect(prompts[1]).toContain("used [redacted]");
+
+  const outward = [
+    JSON.stringify(prompts),
+    await transcriptOf(stub, publicId),
+    await storageText(name),
+    await sqLiteText(name),
+  ].join("\n");
+
+  for (const value of [firstAccess, renewed, ...Object.values(credentials)])
+    expect(outward).not.toContain(value);
+}, 20_000);

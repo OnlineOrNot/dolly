@@ -15,6 +15,7 @@ const McpConnection = Schema.Struct({
   transport: Schema.Literal("http"),
   target: Schema.String,
   headerKeys: Schema.Array(Schema.String),
+  awsCredentials: Schema.optional(Schema.Literals(["available", "configured"])),
   status: Schema.Literals(["connected", "needs-auth", "unreachable"]),
   detail: Schema.optional(Schema.String),
 });
@@ -69,6 +70,7 @@ const TOKEN_CONNECT_URLS = new Map([
 ]);
 
 const KNOWN_NAMES = new Map([
+  ["aws", "AWS"],
   ["github", "GitHub"],
   ["posthog", "PostHog"],
   ["workos", "WorkOS"],
@@ -129,6 +131,7 @@ export function ConnectionsSettings() {
   const [showAdd, setShowAdd] = useState(false);
   const [error, setError] = useState("");
   const [tokenConnect, setTokenConnect] = useState<McpConnection | null>(null);
+  const [awsConnect, setAwsConnect] = useState<McpConnection | null>(null);
   const [oauthByName, setOauthByName] = useState<Record<string, OauthStatus>>({});
   const polls = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -305,6 +308,7 @@ export function ConnectionsSettings() {
           {data.map((server) => {
             const meta = STATUS_META[server.status];
             const oauth = oauthByName[server.name];
+            const awsConfigured = server.awsCredentials === "configured";
 
             return (
               <li key={server.name} className="mcp-row">
@@ -312,7 +316,8 @@ export function ConnectionsSettings() {
                 <div className="mcp-body">
                   <div className="mcp-title">
                     <span className="mcp-name">{displayName(server.name)}</span>
-                    {oauth?.shared && (
+                    {awsConfigured && <span className="mcp-pill">AWS credentials</span>}
+                    {!awsConfigured && oauth?.shared && (
                       <span
                         className="mcp-pill"
                         title={`Workspace grant${oauth.shared.connectedBy ? ` (by ${oauth.shared.connectedBy})` : ""}`}
@@ -352,7 +357,7 @@ export function ConnectionsSettings() {
                       label: oauth?.shared ? "Reconnect (workspace)" : "Connect (workspace)",
                       icon: <PlusIcon />,
                       onSelect: () => void oauthConnect(server),
-                      hidden: oauth?.manualToken,
+                      hidden: awsConfigured || oauth?.manualToken,
                     },
                     {
                       label: "Connect with API token",
@@ -364,7 +369,15 @@ export function ConnectionsSettings() {
                       label: oauth?.manualToken ? "Disconnect token" : "Disconnect OAuth",
                       icon: <TrashIcon />,
                       onSelect: () => void oauthDisconnect(server),
-                      hidden: !oauth?.shared,
+                      hidden: awsConfigured || !oauth?.shared,
+                    },
+                    {
+                      label: awsConfigured
+                        ? "Replace AWS credentials"
+                        : "Connect with AWS credentials",
+                      icon: <KeyIcon />,
+                      onSelect: () => setAwsConnect(server),
+                      hidden: !server.awsCredentials,
                     },
                     {
                       label: "Remove server",
@@ -379,6 +392,17 @@ export function ConnectionsSettings() {
             );
           })}
         </ul>
+      )}
+
+      {awsConnect && (
+        <ConnectAwsDialog
+          server={awsConnect}
+          onClose={() => setAwsConnect(null)}
+          onConnected={() => {
+            setAwsConnect(null);
+            void load(true);
+          }}
+        />
       )}
 
       {tokenConnect && (
@@ -545,6 +569,103 @@ function ConnectTokenDialog({
   );
 }
 
+function ConnectAwsDialog({
+  server,
+  onClose,
+  onConnected,
+}: {
+  server: McpConnection;
+  onClose: () => void;
+  onConnected: () => void;
+}) {
+  const [accessKeyId, setAccessKeyId] = useState("");
+  const [secretAccessKey, setSecretAccessKey] = useState("");
+  const [sessionToken, setSessionToken] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const valid = accessKeyId.trim() && secretAccessKey.trim();
+  const replacing = server.awsCredentials === "configured";
+
+  async function connect(event: FormEvent) {
+    event.preventDefault();
+
+    if (!valid || saving) return;
+    setSaving(true);
+    setError("");
+
+    try {
+      await request(
+        `${path(server.name)}/aws`,
+        {
+          accessKeyId: accessKeyId.trim(),
+          secretAccessKey: secretAccessKey.trim(),
+          ...(sessionToken.trim() && { sessionToken: sessionToken.trim() }),
+        },
+        undefined,
+        "POST",
+      );
+      onConnected();
+    } catch (cause) {
+      setError(message(cause, "Could not connect with AWS credentials"));
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={replacing ? "Replace AWS credentials" : "Connect with AWS credentials"}
+      onClose={onClose}
+    >
+      <form onSubmit={(event) => void connect(event)}>
+        <p className="field-help">
+          Dolly checks these credentials with AWS. Saved values are never shown again. Replace
+          temporary credentials when their AWS session expires.
+        </p>
+        <label htmlFor="mcp-aws-key-id">Access key ID</label>
+        <Input
+          id="mcp-aws-key-id"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={accessKeyId}
+          onChange={(event) => setAccessKeyId(event.target.value)}
+        />
+        <label htmlFor="mcp-aws-secret">Secret access key</label>
+        <Input
+          id="mcp-aws-secret"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={secretAccessKey}
+          onChange={(event) => setSecretAccessKey(event.target.value)}
+        />
+        <label htmlFor="mcp-aws-session-token">Session token (temporary credentials only)</label>
+        <Input
+          id="mcp-aws-session-token"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={sessionToken}
+          onChange={(event) => setSessionToken(event.target.value)}
+        />
+        {error && (
+          <p role="alert" className="error-text">
+            {error}
+          </p>
+        )}
+        <div className="modal-actions">
+          <button type="button" className="secondary-button" onClick={onClose} disabled={saving}>
+            Cancel
+          </button>
+          <button type="submit" className="primary-button" disabled={!valid || saving}>
+            {saving ? "Checking…" : replacing ? "Replace credentials" : "Connect"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 const SHARED_HOSTS = [
   "workers.dev",
   "vercel.app",
@@ -555,6 +676,7 @@ const SHARED_HOSTS = [
 ];
 
 const KNOWN_ORIGIN_NAMES = new Map([
+  ["https://aws-mcp.us-east-1.api.aws", "aws"],
   ["https://mcp.vercel.com", "vercel"],
   ["https://api.getvero.com", "vero"],
   ["https://api.oneleet.com", "oneleet"],
@@ -669,8 +791,9 @@ function AddMcpForm({ onClose, onAdded }: { onClose: () => void; onAdded: () => 
         placeholder="Authorization: Bearer <api-key>"
       />
       <p className="field-help">
-        Leave headers blank for servers that sign in with OAuth, then choose Connect from the row's
-        menu. Local stdio servers aren't supported: dolly runs in a Worker.
+        {nameFromUrl(url) === "aws" && url.trim().startsWith("https://aws-mcp.")
+          ? "For AWS credentials, leave headers blank, then choose Connect with AWS credentials from the row's menu."
+          : "Leave headers blank for servers that sign in with OAuth, then choose Connect from the row's menu. Local stdio servers aren't supported: dolly runs in a Worker."}
       </p>
       {error && (
         <p role="alert" className="error-text">

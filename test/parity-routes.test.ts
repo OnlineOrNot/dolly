@@ -980,7 +980,7 @@ it("masks every original range in the copied title and area", async () => {
         });
 
         expect(saved.stored).toBe(true);
-        secrets.mockResolvedValue(current);
+        secrets.mockResolvedValue({ shared: current, aws: [] });
 
         const row = await agent.remoteSessionRow(publicId);
 
@@ -1157,12 +1157,12 @@ it.each(["resolves", "rejects"] as const)(
 
         if (redaction === undefined) throw new Error("Owner has no redaction service");
 
-        const delayed = Promise.withResolvers<readonly string[]>();
+        const delayed = Promise.withResolvers<{ shared: string[]; aws: string[] }>();
 
         const current = vi
           .spyOn(redaction, "current")
           .mockImplementationOnce(() => delayed.promise)
-          .mockResolvedValue([secret]);
+          .mockResolvedValue({ shared: [secret], aws: [] });
 
         const feed = agent["sessionsFeed"];
         const baseline = agent["sessionsVersion"];
@@ -1188,7 +1188,7 @@ it.each(["resolves", "rejects"] as const)(
 
         if (started > 0 && outcome === "rejects")
           delayed.reject(new Error("Credential read unavailable"));
-        else delayed.resolve([secret]);
+        else delayed.resolve({ shared: [secret], aws: [] });
 
         return { baseline, started };
       });

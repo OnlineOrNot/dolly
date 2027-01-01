@@ -254,6 +254,10 @@ Two separate push triggers don't enforce deploy order. Don't rely on them to bri
 
 Add the HTTPS servers you need in **Settings > Connections** and authorize them on this instance. For OAuth, use this instance's main Worker origin: Dolly builds the callback URL from that origin. Don't transfer saved authorizations from another instance.
 
+For [AWS MCP Server](https://docs.aws.amazon.com/signin/latest/userguide/aws-mcp-server.html), add `https://aws-mcp.us-east-1.api.aws/mcp` (or its regional AWS endpoint) without headers. On its card, choose **Connect with AWS credentials** and enter an access key ID and secret access key, plus the session token if the credentials are temporary. AWS's browser OAuth redirect allowlist does not include Dolly. Instead, Dolly uses IAM to obtain and renew short-lived AWS access tokens. Use **Replace AWS credentials** to rotate keys or replace expired temporary credentials; remove the server to delete its stored keys.
+
+Grant the IAM identity `signin:CreateOAuth2Token` on `arn:aws:signin:*:*:service-principal/aws-mcp.amazonaws.com`. The identity's AWS permissions determine what the tools can do; Dolly does not make them read-only.
+
 ### Review new pull requests
 
 Automatic reviews are an automation, after Open Session's `github-pr-review` recipe.
