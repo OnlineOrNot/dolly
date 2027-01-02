@@ -154,3 +154,88 @@ test("lists MCP servers with status, connects a token server and adds a server w
   await expect(page.getByText("Internal")).toBeVisible();
   await expect(page.getByText("secret-value")).toHaveCount(0);
 });
+
+test("connects and replaces AWS credentials without ever prefilling the saved values", async ({
+  page,
+}) => {
+  const submitted: unknown[] = [];
+  let configured = false;
+
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+
+    if (path === "/api/auth")
+      return route.fulfill({ json: { github, ownerClaimed: true, user: { login: "octocat" } } });
+
+    if (path === "/api/connections")
+      return route.fulfill({
+        json: {
+          mcpServers: [
+            {
+              name: "aws",
+              transport: "http",
+              target: "https://aws-mcp.us-east-1.api.aws/mcp",
+              headerKeys: [],
+              status: configured ? "connected" : "needs-auth",
+              awsCredentials: configured ? "configured" : "available",
+            },
+          ],
+        },
+      });
+
+    if (path === "/api/connections/mcp/aws/oauth")
+      return route.fulfill({ json: { users: [], manualToken: false } });
+
+    if (path === "/api/connections/mcp/aws/aws" && route.request().method() === "POST") {
+      submitted.push(route.request().postDataJSON());
+
+      if (submitted.length === 1)
+        return route.fulfill({
+          status: 400,
+          json: { error: "AWS refused the credentials (HTTP 403)." },
+        });
+
+      configured = true;
+
+      return route.fulfill({ json: { ok: true } });
+    }
+
+    return route.fulfill({ status: 404, json: { error: "unexpected" } });
+  });
+
+  await page.goto("/settings/connections");
+  await page.getByRole("button", { name: "Add MCP server" }).click();
+  await page.getByLabel("URL").fill("HTTPS://AWS-MCP.EU-WEST-1.API.AWS/mcp");
+  await expect(page.getByLabel("Name")).toHaveValue("aws");
+  await expect(page.getByText(/For AWS credentials, leave headers blank/)).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Manage aws" }).click();
+  await page.getByRole("menuitem", { name: "Connect with AWS credentials" }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect with AWS credentials" });
+  const connect = dialog.getByRole("button", { name: "Connect" });
+
+  await dialog.getByLabel("Access key ID").fill("TESTAWSMCP0000000001");
+  await dialog.getByLabel("Secret access key").fill("fixture-wrong-secret");
+  await connect.click();
+  await expect(dialog.getByRole("alert")).toHaveText("AWS refused the credentials (HTTP 403).");
+  await dialog.getByLabel("Secret access key").fill("fixture-correct-secret");
+  await dialog.getByLabel(/Session token/).fill("fixture-session-token");
+  await connect.click();
+  await expect(page.getByText("AWS credentials", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Manage aws" }).click();
+  await expect(page.getByRole("menuitem", { name: /OAuth|workspace/ })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Replace AWS credentials" }).click();
+  const replacement = page.getByRole("dialog", { name: "Replace AWS credentials" });
+
+  for (const label of ["Access key ID", "Secret access key", "Session token"])
+    await expect(replacement.getByLabel(label)).toHaveValue("");
+
+  expect(submitted).toEqual([
+    { accessKeyId: "TESTAWSMCP0000000001", secretAccessKey: "fixture-wrong-secret" },
+    {
+      accessKeyId: "TESTAWSMCP0000000001",
+      secretAccessKey: "fixture-correct-secret",
+      sessionToken: "fixture-session-token",
+    },
+  ]);
+});

@@ -1,3 +1,4 @@
+import { AwsClient } from "aws4fetch";
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -3053,3 +3054,631 @@ it("rejects a proposal whose URL path contains a known secret", async () => {
   expect(outboundServers(seen)).toEqual([]);
   expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
 }, 45_000);
+
+const AWS_MCP = "https://aws-mcp.us-east-1.api.aws/mcp";
+const AWS_SIGN_IN = "https://us-east-1.oauth.signin.aws/v1/token";
+
+const AWS_CREDENTIALS = {
+  accessKeyId: "TESTAWSMCP0000000001",
+  secretAccessKey: "fixture-aws-mcp-secret",
+  sessionToken: "fixture-aws-mcp-session",
+};
+
+const AWS_AUTH = "/connections/mcp/aws/aws";
+
+const awsToken = (token: string, expiresIn = 3600) =>
+  Response.json({ access_token: token, expires_in: expiresIn, token_type: "Bearer" });
+
+it("matches AWS's published POST query and temporary-session SigV4 vectors in the Worker", async () => {
+  const options = {
+    accessKeyId: "AKIDEXAMPLE",
+    secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    region: "us-east-1",
+    service: "service",
+  };
+
+  const aws = { datetime: "20150830T123600Z", allHeaders: true };
+  const scope = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request";
+
+  const post = await new AwsClient(options).sign("https://example.amazonaws.com/?Param1=value1", {
+    method: "POST",
+    aws,
+  });
+
+  expect(post.headers.get("authorization")).toBe(
+    `${scope}, SignedHeaders=host;x-amz-date, Signature=28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11`,
+  );
+
+  const sessionToken = "6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267";
+
+  const temporary = await new AwsClient({ ...options, sessionToken }).sign(
+    "https://example.amazonaws.com/",
+    { aws },
+  );
+
+  expect(temporary.headers.get("x-amz-security-token")).toBe(sessionToken);
+  expect(temporary.headers.get("authorization")).toBe(
+    `${scope}, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8`,
+  );
+});
+
+it("connects AWS by minting the documented signed request and returns no secrets", async () => {
+  const signed =
+    "AWS4-HMAC-SHA256 Credential=TESTAWSMCP0000000001/20150830/us-east-1/signin/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=db62c3225d22f6fa562fe948edd97a4f3c86ae9c5428c695163d8c29182e2159";
+
+  const arrived = Date.parse("2015-08-30T12:36:00Z");
+  const accessToken = "fixture-aws-mcp-short-access";
+  const mcpCalls: Parameters<typeof mcpEndpoint>[0] = [];
+
+  const seen = network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken(accessToken, 600),
+    [`POST ${AWS_MCP}`]: mcpEndpoint(mcpCalls),
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  const owner = env.AGENT.getByName("owner");
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect(
+    (
+      await SELF.fetch(`https://worker/api${AWS_AUTH}`, {
+        method: "POST",
+        body: JSON.stringify(AWS_CREDENTIALS),
+      })
+    ).status,
+  ).toBe(401);
+  expect(await owner.ownerSecrets()).not.toContain(AWS_CREDENTIALS.secretAccessKey);
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+
+  try {
+    vi.setSystemTime(arrived);
+    const response = await call(AWS_AUTH, "POST", AWS_CREDENTIALS);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(await (await call("/connections?refresh=1")).json()).toEqual({
+      mcpServers: [
+        {
+          name: "aws",
+          transport: "http",
+          target: AWS_MCP,
+          headerKeys: [],
+          status: "connected",
+          awsCredentials: "configured",
+        },
+      ],
+    });
+    expect(await (await call("/connections/mcp/aws/oauth")).json()).toEqual({
+      users: [],
+      manualToken: false,
+    });
+
+    const signIn = seen.filter(({ url }) => url.startsWith(AWS_SIGN_IN));
+    const [request] = signIn;
+
+    expect(signIn).toHaveLength(1);
+    expect(mcpCalls.filter(({ method }) => method === "tools/list")).toHaveLength(2);
+    expect(mcpCalls.every(({ authorization }) => authorization === `Bearer ${accessToken}`)).toBe(
+      true,
+    );
+    expect(request.url).toBe(`${AWS_SIGN_IN}?x-amz-client-auth-method=iam`);
+    expect(request.method).toBe("POST");
+    expect(request.redirect).toBe("manual");
+    expect(request.headers.get("authorization")).toBe(signed);
+    expect(request.headers.get("content-type")).toBe("application/json");
+    expect(request.headers.get("x-amz-security-token")).toBe(AWS_CREDENTIALS.sessionToken);
+    expect(request.body).toBe(
+      '{"grant_type":"client_credentials","resource":"aws-mcp.amazonaws.com"}',
+    );
+
+    const stored = await runInDurableObject(owner, async (agent, state) => ({
+      auth: await state.storage.get("mcp:aws-auth:aws"),
+      oldAuth: await state.storage.get("mcp:auth:aws"),
+      borrowed: await readBorrowedMcp(state.storage, {}),
+      redaction: await agent["titleSecrets"](),
+    }));
+
+    expect(stored.oldAuth).toBeUndefined();
+    expect(stored.auth).toMatchObject({
+      credentials: AWS_CREDENTIALS,
+      shared: { tokens: { accessToken, expiresAt: arrived + 600_000 }, refreshable: true },
+    });
+    expect(stored.borrowed.auth.aws.shared).toEqual({
+      tokens: { accessToken, expiresAt: arrived + 600_000 },
+      updatedAt: new Date(arrived).toISOString(),
+      refreshable: true,
+    });
+
+    for (const value of Object.values(AWS_CREDENTIALS)) {
+      expect(stored.redaction).toContain(value);
+      expect(await owner.ownerSecrets()).not.toContain(value);
+      expect(JSON.stringify(stored.borrowed)).not.toContain(value);
+    }
+
+    expect(await owner.ownerSecrets()).not.toContain(accessToken);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("refuses untrusted endpoints and does not echo AWS rejection bodies, redirects or credentials", async () => {
+  const logs = vi.spyOn(console, "error");
+
+  let response = () =>
+    new Response(
+      JSON.stringify({ error: "access_denied", message: JSON.stringify(AWS_CREDENTIALS) }),
+      { status: 400 },
+    );
+
+  const seen = network({ [`POST ${AWS_SIGN_IN}`]: () => response() });
+
+  for (const [name, url] of Object.entries({
+    lookalike: "https://aws-mcp.us-east-1.api.aws.example/mcp",
+    port: "https://aws-mcp.us-east-1.api.aws:444/mcp",
+    path: "https://aws-mcp.us-east-1.api.aws/mcp-redirect",
+    query: `${AWS_MCP}?not=canonical`,
+  })) {
+    expect((await call("/connections/mcp", "POST", { name, url })).status).toBe(200);
+    const denied = await call(`/connections/mcp/${name}/aws`, "POST", AWS_CREDENTIALS);
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toEqual({
+      error: "AWS credentials require an HTTPS AWS MCP server URL.",
+    });
+  }
+
+  expect(seen).toHaveLength(0);
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+
+  const invalid = await call(AWS_AUTH, "POST", {
+    ...AWS_CREDENTIALS,
+    accessKeyId: "invalid\ncredential",
+  });
+
+  expect(invalid.status).toBe(400);
+  expect(await invalid.text()).not.toContain(AWS_CREDENTIALS.secretAccessKey);
+  expect(seen).toHaveLength(0);
+
+  const denied = await call(AWS_AUTH, "POST", AWS_CREDENTIALS);
+  expect(denied.status).toBe(400);
+  expect(await denied.json()).toEqual({
+    error:
+      "AWS refused the credentials (HTTP 400). Check the keys, session token and signin:CreateOAuth2Token permission.",
+  });
+
+  response = () =>
+    new Response(null, {
+      status: 307,
+      headers: { Location: "https://redirect.invalid/mint" },
+    });
+  const redirected = await call(AWS_AUTH, "POST", AWS_CREDENTIALS);
+  expect(redirected.status).toBe(400);
+  expect(await redirected.json()).toEqual({
+    error: "AWS Sign-In did not issue an access token (HTTP 307).",
+  });
+
+  expect(seen.map((request) => [request.url, request.redirect])).toEqual(
+    Array.from({ length: 2 }, () => [`${AWS_SIGN_IN}?x-amz-client-auth-method=iam`, "manual"]),
+  );
+  expect(logs).not.toHaveBeenCalled();
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      state.storage.get("mcp:aws-auth:aws"),
+    ),
+  ).toBeUndefined();
+});
+
+it("does not follow AWS MCP redirects or call it anonymously after renewal fails", async () => {
+  const redirection = "https://redirect.invalid/mcp";
+  let issued = () => awsToken("fixture-valid-bearer", 600);
+
+  const reachable = mcpEndpoint([]);
+  let endpoint: Handler = reachable;
+
+  const seen = network({
+    [`POST ${AWS_SIGN_IN}`]: () => issued(),
+    [`POST ${AWS_MCP}`]: (...args) => endpoint(...args),
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  const owner = env.AGENT.getByName("owner");
+  const run = () => runProgram('return await callTool("aws", "test", {})');
+
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+  endpoint = () => new Response(null, { status: 307, headers: { Location: redirection } });
+  expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+    mcpServers: [{ name: "aws", status: "unreachable" }],
+  });
+  expect(resultText(await run())).toContain("redirected the request");
+  const mcp = seen.filter((request) => request.url === AWS_MCP && request.method === "POST");
+
+  expect(mcp.length).toBeGreaterThan(0);
+  expect(
+    mcp.every(
+      (request) =>
+        request.redirect === "manual" &&
+        request.headers.get("authorization") === "Bearer fixture-valid-bearer",
+    ),
+  ).toBe(true);
+  expect(seen.some((request) => request.url === redirection)).toBe(false);
+
+  await runInDurableObject(owner, async (_, state) => {
+    const auth = await state.storage.get<McpServerAuth>("mcp:aws-auth:aws");
+
+    if (!auth?.shared) throw new Error("AWS token not stored");
+    auth.shared.tokens.expiresAt = Date.now() - 1;
+    await state.storage.put("mcp:aws-auth:aws", auth);
+  });
+
+  issued = () =>
+    new Response(null, { status: 403, headers: { "x-amzn-errortype": "ExpiredTokenException" } });
+  const result = await run();
+  expect(resultText(result)).toContain("The AWS session token expired");
+  expect(
+    seen.filter((request) => request.url === AWS_MCP && request.method === "POST"),
+  ).toHaveLength(mcp.length);
+  expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+    mcpServers: [
+      {
+        name: "aws",
+        status: "needs-auth",
+        detail: expect.stringContaining("The AWS session token expired"),
+      },
+    ],
+  });
+
+  const failedReplace = await call(AWS_AUTH, "POST", AWS_CREDENTIALS);
+  expect(failedReplace.status).toBe(400);
+  expect(await failedReplace.text()).not.toContain(AWS_CREDENTIALS.sessionToken);
+  issued = () => awsToken("fixture-replacement-bearer");
+  endpoint = reachable;
+  expect(
+    (
+      await call(AWS_AUTH, "POST", {
+        accessKeyId: AWS_CREDENTIALS.accessKeyId,
+        secretAccessKey: "fixture-replacement-secret",
+      })
+    ).status,
+  ).toBe(200);
+
+  const replaced = await runInDurableObject(owner, (_, state) =>
+    readBorrowedMcp(state.storage, {}),
+  );
+
+  const stored = replaced.auth.aws;
+
+  expect(stored.epoch).toBe(2);
+  expect(stored.shared?.tokens.accessToken).toBe("fixture-replacement-bearer");
+  const lastMint = seen.findLast(({ url }) => url.startsWith(AWS_SIGN_IN));
+
+  expect(lastMint?.headers.has("x-amz-security-token")).toBe(false);
+  expect((await call("/connections/mcp/aws", "DELETE")).status).toBe(200);
+  expect(
+    await runInDurableObject(owner, (_, state) => state.storage.get("mcp:aws-auth:aws")),
+  ).toBeUndefined();
+});
+
+it("coalesces concurrent AWS bearer rejections and ignores stale or mismatched reports", async () => {
+  let mints = 0;
+  network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken(`fixture-token-${++mints}`),
+    [`POST ${AWS_MCP}`]: mcpEndpoint([]),
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  const otherBinding = {
+    serverId: "linear-1",
+    epoch: 0,
+    serverUrl: `${LINEAR}/mcp`,
+    rejectedToken: "fixture-oauth-token",
+  };
+
+  await saveOwnerMcp({
+    servers: { linear: { id: otherBinding.serverId, type: "http", url: otherBinding.serverUrl } },
+    auth: {
+      serverId: otherBinding.serverId,
+      epoch: otherBinding.epoch,
+      serverUrl: otherBinding.serverUrl,
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      endpoints: { authorize: `${LINEAR}/authorize`, token: `${LINEAR}/token` },
+      clientId: "dolly-client",
+      shared: {
+        tokens: { accessToken: otherBinding.rejectedToken },
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+  const owner = env.AGENT.getByName("owner");
+
+  const borrows = await runInDurableObject(owner, async (agent, state) => {
+    const auth = await state.storage.get<McpServerAuth>("mcp:aws-auth:aws");
+
+    if (!auth?.shared) throw new Error("AWS token not stored");
+
+    const binding = {
+      serverId: auth.serverId,
+      epoch: auth.epoch,
+      serverUrl: auth.serverUrl,
+      rejectedToken: auth.shared.tokens.accessToken,
+    };
+
+    const mcp = agent["mcp"];
+
+    for (const bad of [
+      { epoch: binding.epoch + 1 },
+      { serverId: "different-server" },
+      { serverUrl: "https://different.example/mcp" },
+    ]) {
+      expect(await mcp.refreshBorrowed("aws", { ...binding, ...bad })).toBeUndefined();
+    }
+
+    expect(await mcp.refreshBorrowed("aws", otherBinding)).toBeUndefined();
+    expect(await mcp.refreshBorrowed("linear", otherBinding)).toMatchObject({
+      tokens: { accessToken: otherBinding.rejectedToken },
+    });
+    expect(mints).toBe(1);
+
+    const joined = await Promise.all([
+      mcp.refreshBorrowed("aws", binding),
+      mcp.refreshBorrowed("aws", binding),
+    ]);
+
+    return [...joined, await mcp.refreshBorrowed("aws", binding)];
+  });
+
+  expect(mints).toBe(2);
+  expect(borrows[0]).toEqual(borrows[1]);
+  expect(borrows[0]).toMatchObject({ tokens: { accessToken: "fixture-token-2" } });
+  expect(borrows[2]).toEqual(borrows[0]);
+});
+
+it("keeps AWS MCP signed out after a failed first mint even when its public endpoint works", async () => {
+  const seen = network({
+    [`POST ${AWS_SIGN_IN}`]: () => new Response(null, { status: 429 }),
+    [`GET ${AWS_MCP}`]: () => new Response(null, { status: 200 }),
+    [`POST ${AWS_MCP}`]: mcpEndpoint([]),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(400);
+  expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+    mcpServers: [{ name: "aws", status: "needs-auth", awsCredentials: "available" }],
+  });
+  expect(
+    resultText(await runProgram('return await callTool("aws", "create_issue", {})')),
+  ).toContain("No valid AWS access token");
+  expect(seen.map(({ url }) => url)).toEqual([`${AWS_SIGN_IN}?x-amz-client-auth-method=iam`]);
+});
+
+it("rolls back failed AWS credential replacement and removal", async () => {
+  network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken("fixture-original-access"),
+    [`POST ${AWS_MCP}`]: mcpEndpoint([]),
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const { storage } = state;
+    const before = await readBorrowedMcp(storage, {});
+
+    const connections = new McpConnections({
+      get: storage.get.bind(storage),
+      put: storage.put.bind(storage),
+      delete: storage.delete.bind(storage),
+      transaction: (run) =>
+        storage.transaction(async (txn) => {
+          await run(txn);
+          throw new Error("Injected storage transaction failure");
+        }),
+    });
+
+    expect(before.auth.aws).toMatchObject({ epoch: 1 });
+    await expect(
+      connections.saveAwsCredentials("aws", {
+        ...AWS_CREDENTIALS,
+        secretAccessKey: "fixture-replacement-secret",
+      }),
+    ).rejects.toThrow("Injected storage transaction failure");
+    expect(await readBorrowedMcp(storage, {})).toEqual(before);
+    await expect(connections.remove("aws")).rejects.toThrow("Injected storage transaction failure");
+    expect(await readBorrowedMcp(storage, {})).toEqual(before);
+    expect(await storage.get("mcp:aws-auth:aws")).toMatchObject({ credentials: AWS_CREDENTIALS });
+  });
+});
+
+it("renews on the next AWS call after a 401 without replaying the rejected call", async () => {
+  let mints = 0;
+  let calls = 0;
+  const endpoint = mcpEndpoint([]);
+
+  network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken(`fixture-token-${++mints}`),
+    [`POST ${AWS_MCP}`]: async (url, init, request) => {
+      const body = await request.clone().text();
+
+      if (body.includes('"tools/call"')) {
+        calls++;
+
+        if (calls === 1) return new Response(null, { status: 401 });
+      }
+
+      return endpoint(url, init, request);
+    },
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+  const owner = env.AGENT.getByName("owner");
+
+  const issue = 'await tools.aws.create_issue({ title: "Fixture" })';
+  const run = (code: string) => runInDurableObject(owner, (agent) => agent["mcp"].execute(code));
+
+  const first = await run(`
+    try { ${issue}; } catch (error) { console.log(error.message); }
+    return ${issue};
+  `);
+
+  expect(resultText(first)).toContain("HTTP 401");
+  expect(resultText(first)).toContain("No valid AWS access token");
+  expect(calls).toBe(1);
+  expect(mints).toBe(1);
+  expect(resultText(await run(`return ${issue};`))).toContain("Created");
+  expect(calls).toBe(2);
+  expect(mints).toBe(2);
+});
+
+it("honors bounded Retry-After on AWS renewal while the last token is still usable", async () => {
+  let mints = 0;
+  let limited = false;
+
+  network({
+    [`POST ${AWS_SIGN_IN}`]: () => {
+      mints++;
+
+      return limited
+        ? new Response(null, { status: 429, headers: { "Retry-After": "30" } })
+        : awsToken(`fixture-token-${mints}`, 120);
+    },
+    [`POST ${AWS_MCP}`]: mcpEndpoint([]),
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  vi.useFakeTimers({ toFake: ["Date"] });
+
+  try {
+    const now = Date.now();
+
+    const check = async () =>
+      expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+        mcpServers: [{ status: "connected" }],
+      });
+
+    expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+    limited = true;
+    vi.setSystemTime(now + 70_000);
+    await check();
+    expect(mints).toBe(2);
+    vi.setSystemTime(now + 99_000);
+    await check();
+    expect(mints).toBe(2);
+    limited = false;
+    vi.setSystemTime(now + 100_000);
+    await check();
+    expect(mints).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([false, true])(
+  "limits persistent AWS 401s to one renewal (cold catalog rejection: %s)",
+  async (cold) => {
+    let mints = 0;
+    let calls = 0;
+    let rejected = false;
+    const endpoint = mcpEndpoint([]);
+
+    network({
+      [`POST ${AWS_SIGN_IN}`]: () => awsToken(`fixture-token-${++mints}`),
+      [`POST ${AWS_MCP}`]: async (url, init, request) => {
+        const body = await request.clone().text();
+
+        if (rejected && cold && body.includes('"tools/list"'))
+          return new Response(null, { status: 401 });
+
+        if (body.includes('"tools/call"')) {
+          calls++;
+
+          if (rejected) return new Response(null, { status: 401 });
+        }
+
+        return endpoint(url, init, request);
+      },
+      [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+    });
+
+    expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(
+      200,
+    );
+    expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+    const owner = env.AGENT.getByName("owner");
+
+    const run = () =>
+      runInDurableObject(owner, (agent) =>
+        agent["mcp"].execute('return await callTool("aws", "create_issue", { title: "Fixture" })'),
+      );
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+
+    try {
+      const now = Date.now();
+
+      rejected = true;
+      expect(resultText(await run())).toContain("HTTP 401");
+      expect(mints).toBe(cold ? 2 : 1);
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(calls).toBe(cold ? 1 : 2);
+      expect(mints).toBe(2);
+
+      rejected = false;
+      vi.setSystemTime(now + 6_000);
+      expect(resultText(await run())).toContain("Created");
+      expect(mints).toBe(3);
+
+      rejected = true;
+      expect(resultText(await run())).toContain("HTTP 401");
+      expect(mints).toBe(3);
+      expect(resultText(await run())).toContain("AWS MCP refused the renewed access token");
+      expect(mints).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not terminate an AWS status probe with the bearer rejected by tools/list", async () => {
+  let deny = false;
+  const endpoint = mcpEndpoint([]);
+
+  const seen = network({
+    [`POST ${AWS_SIGN_IN}`]: () => awsToken("fixture-aws-probe"),
+    [`POST ${AWS_MCP}`]: async (url, init, request) => {
+      const message = Schema.decodeUnknownSync(Schema.fromJsonString(RpcRequest))(
+        await request.clone().text(),
+      );
+
+      if (deny && message.method === "tools/list") return new Response(null, { status: 401 });
+
+      return endpoint(url, init, request);
+    },
+    [`DELETE ${AWS_MCP}`]: () => new Response(null, { status: 204 }),
+  });
+
+  expect((await call("/connections/mcp", "POST", { name: "aws", url: AWS_MCP })).status).toBe(200);
+  expect((await call(AWS_AUTH, "POST", AWS_CREDENTIALS)).status).toBe(200);
+  const deletes = () => seen.filter(({ method }) => method === "DELETE");
+
+  await expect.poll(() => deletes().length).toBe(1);
+  expect(deletes()[0].headers.get("mcp-session-id")).toBe("session-1");
+  deny = true;
+
+  expect(await (await call("/connections?refresh=1")).json()).toMatchObject({
+    mcpServers: [{ status: "needs-auth", detail: expect.stringContaining("HTTP 401") }],
+  });
+  expect(
+    seen
+      .filter(({ body }) => body.includes('"tools/list"'))
+      .at(-1)
+      ?.headers.get("mcp-session-id"),
+  ).toBe("session-1");
+  expect(deletes()).toHaveLength(1);
+});

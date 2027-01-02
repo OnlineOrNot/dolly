@@ -199,10 +199,10 @@ it("retries a failed load instead of keeping an empty list", async () => {
   const result = await runInDurableObject(owner(), async (agent, state) => {
     const calls = recordStorageGets(state);
     const mcp = agent["mcp"];
-    const original = mcp.secrets.bind(mcp);
+    const original = mcp.secretValues.bind(mcp);
     let failures = 2;
 
-    mcp.secrets = async () => {
+    mcp.secretValues = async () => {
       if (failures > 0) {
         failures--;
 
@@ -252,10 +252,10 @@ it("starts a fresh load for a caller that arrives after a secret was written", a
     const firstReached = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
     const mcp = agent["mcp"];
-    const original = mcp.secrets;
+    const original = mcp.secretValues;
     let calls = 0;
 
-    const load = vi.spyOn(mcp, "secrets").mockImplementation(async () => {
+    const load = vi.spyOn(mcp, "secretValues").mockImplementation(async () => {
       if (++calls === 1) {
         firstReached.resolve();
         await releaseFirst.promise;

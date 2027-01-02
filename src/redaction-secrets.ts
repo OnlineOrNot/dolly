@@ -1,9 +1,9 @@
-export class RedactionSecrets {
-  private value: readonly string[] | undefined;
-  private loading: Promise<readonly string[]> | undefined;
+export class RedactionSecrets<T> {
+  private value: T | undefined;
+  private loading: Promise<T> | undefined;
   private version = 0;
 
-  constructor(private readonly read: () => Promise<readonly string[]>) {}
+  constructor(private readonly read: () => Promise<T>) {}
 
   invalidate() {
     this.version++;
@@ -11,7 +11,7 @@ export class RedactionSecrets {
     this.loading = undefined;
   }
 
-  async current(): Promise<readonly string[]> {
+  async current(): Promise<T> {
     const cached = this.value;
 
     if (cached !== undefined) return cached;

@@ -9,6 +9,7 @@ import {
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type { JsonObject } from "./mcp-codemode";
 
@@ -107,8 +108,11 @@ function bounded(response: Response, overflow: () => void) {
   });
 }
 
-function guardedFetch(overflow: () => void) {
+function guardedFetch(overflow: () => void, pinnedUrl?: string) {
   return async (input: string | URL, init?: RequestInit) => {
+    if (pinnedUrl && new URL(input).href !== pinnedUrl)
+      throw new Error("The AWS MCP request did not target its configured endpoint");
+
     if ((init?.method ?? "GET").toUpperCase() === "GET")
       return new Response(null, { status: 405, statusText: "Method Not Allowed" });
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -119,6 +123,11 @@ function guardedFetch(overflow: () => void) {
       redirect: "manual",
       signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
     });
+
+    if (pinnedUrl && response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("The AWS MCP server redirected the request; Dolly did not follow it");
+    }
 
     return bounded(response, overflow);
   };
@@ -149,7 +158,7 @@ export interface McpSession {
     args: JsonObject,
     definition?: { inputSchema?: JsonObject },
   ): Promise<typeof CallToolResult.Type>;
-  close(): void;
+  close(terminate?: boolean): void;
 }
 
 function newClient() {
@@ -164,16 +173,24 @@ function newClient() {
   );
 }
 
-async function connect(url: string, headers: Record<string, string>, prior?: PriorDiscovery) {
+async function connect(
+  url: string,
+  headers: Record<string, string>,
+  prior?: PriorDiscovery,
+  pinEndpoint?: boolean,
+) {
   const state = { overflowed: false };
   const client = newClient();
 
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers, redirect: "manual" },
-    fetch: guardedFetch(() => {
-      state.overflowed = true;
-      void client.close().catch(() => {});
-    }),
+    fetch: guardedFetch(
+      () => {
+        state.overflowed = true;
+        void client.close().catch(() => {});
+      },
+      pinEndpoint ? url : undefined,
+    ),
 
     redirectPolicy: "follow",
 
@@ -218,23 +235,50 @@ function retryAsLegacy(cause: unknown): cause is SdkError {
   return cause instanceof SdkError && cause.code === SdkErrorCode.RequestTimeout;
 }
 
+function maskBearer(value: Schema.Json, token: string): Schema.Json {
+  if (Predicate.isString(value)) return value.replaceAll(token, "[redacted]");
+
+  if (Array.isArray(value)) return value.map((item) => maskBearer(item, token));
+
+  if (value !== null && !Predicate.isNumber(value) && !Predicate.isBoolean(value))
+    return Object.fromEntries(
+      Object.entries<Schema.Json>(value).map(([key, item]) => [
+        key.replaceAll(token, "[redacted]"),
+        maskBearer(item, token),
+      ]),
+    );
+
+  return value;
+}
+
 export async function openMcpSession(
   url: string,
   headers: Record<string, string>,
   prior?: PriorDiscovery,
   forget?: () => void,
+  pinEndpoint?: boolean,
 ): Promise<McpSession> {
+  const token = pinEndpoint ? headers.Authorization?.slice("Bearer ".length) : undefined;
+
+  const safeError = (cause: unknown) => {
+    const error = explain(cause);
+
+    return token && !(error instanceof McpHttpError)
+      ? new Error(error.message.replaceAll(token, "[redacted]"))
+      : error;
+  };
+
   let opened: Awaited<ReturnType<typeof connect>>;
 
   try {
-    opened = await connect(url, headers, prior).catch(async (error) => {
-      if (prior) return connect(url, headers);
+    opened = await connect(url, headers, prior, pinEndpoint).catch(async (error) => {
+      if (prior) return connect(url, headers, undefined, pinEndpoint);
 
-      if (retryAsLegacy(error)) return connect(url, headers, { kind: "legacy" });
+      if (retryAsLegacy(error)) return connect(url, headers, { kind: "legacy" }, pinEndpoint);
       throw error;
     });
   } catch (error) {
-    throw explain(error);
+    throw safeError(error);
   }
 
   const { client, transport, state } = opened;
@@ -242,7 +286,7 @@ export async function openMcpSession(
   const failure = (cause: unknown) => {
     if (rejectsEra(cause)) forget?.();
 
-    return state.overflowed ? new Error(TOO_LARGE) : explain(cause);
+    return state.overflowed ? new Error(TOO_LARGE) : safeError(cause);
   };
 
   const discover = client.getDiscoverResult();
@@ -254,11 +298,23 @@ export async function openMcpSession(
 
     async listTools(cursor) {
       try {
-        return await client.request(
+        const page = await client.request(
           { method: "tools/list", params: cursor === undefined ? {} : { cursor } },
           ToolsPageStandard,
           { timeout: REQUEST_TIMEOUT_MS },
         );
+
+        return token
+          ? {
+              ...page,
+              tools: Schema.decodeUnknownSync(ToolsPage)({
+                tools:
+                  page.tools === undefined
+                    ? undefined
+                    : maskBearer(Schema.decodeUnknownSync(Schema.Json)(page.tools), token),
+              }).tools,
+            }
+          : page;
       } catch (error) {
         throw failure(error);
       }
@@ -282,7 +338,9 @@ export async function openMcpSession(
         throw failure(error);
       }
 
-      const decoded = Schema.decodeUnknownOption(CallToolResult)(result);
+      const decoded = Schema.decodeUnknownOption(CallToolResult)(
+        token ? maskBearer(Schema.decodeUnknownSync(Schema.Json)(result), token) : result,
+      );
 
       if (Option.isNone(decoded))
         throw new Error("MCP server returned an invalid tools/call result");
@@ -290,8 +348,8 @@ export async function openMcpSession(
       return decoded.value;
     },
 
-    close() {
-      void (transport.sessionId ? transport.terminateSession() : Promise.resolve())
+    close(terminate = true) {
+      void (terminate && transport.sessionId ? transport.terminateSession() : Promise.resolve())
         .catch(() => {})
         .finally(() => void client.close().catch(() => {}));
     },

@@ -542,6 +542,7 @@ import {
   MCP_REFUSAL,
   MCP_UNAVAILABLE_PROMPT,
 } from "./mcp";
+import { AwsMcpCredentials } from "./mcp-aws";
 import { attempt, isMissingRpcMessage, rpc, OperationError, toolError } from "./operations";
 import {
   deliveryAttempt,
@@ -2454,7 +2455,7 @@ export class Agent extends DurableObject<Env> {
 
   private readonly ownerServices: OwnerServices;
 
-  private readonly redaction: RedactionSecrets | undefined;
+  private readonly redaction: RedactionSecrets<{ shared: string[]; aws: string[] }> | undefined;
 
   private readonly borrowedGitHub: BorrowedGitHubState | undefined;
   private harness!: Harness;
@@ -10215,11 +10216,11 @@ export class Agent extends DurableObject<Env> {
     return this.claudeTransport;
   }
 
-  ownerSecrets() {
+  async ownerSecrets() {
     this.ownerOnly();
     this.rows.count("ownerServices.secrets");
 
-    return this.titleSecrets();
+    return (await this.cachedTitleSecrets()).shared;
   }
 
   async ownerRowOrigin(publicId: string): Promise<RowOrigin> {
@@ -12931,21 +12932,35 @@ export class Agent extends DurableObject<Env> {
     return { title, ...(previous && { previous }) };
   }
 
-  private async titleSecrets() {
+  private cachedTitleSecrets() {
     return this.redaction === undefined ? this.readTitleSecrets() : this.redaction.current();
   }
 
+  private async titleSecrets() {
+    const { shared, aws } = await this.cachedTitleSecrets();
+
+    return aws.length ? [...shared, ...aws] : shared;
+  }
+
   private async readTitleSecrets() {
-    return this.withMcpSecrets(await Effect.runPromise(this.secrets()));
+    const secrets = await Effect.runPromise(this.secrets());
+    const { shared, aws } = await this.mcp.secretValues();
+
+    return { shared: [...secrets, ...shared], aws };
   }
 
   private async pollingTitleSecrets() {
-    return this.withMcpSecrets(await Effect.runPromise(this.pollingSecrets()));
+    const secrets = await Effect.runPromise(this.pollingSecrets());
+    const { shared, aws } = await this.mcp.secretValues();
+
+    return [...secrets, ...shared, ...aws];
   }
 
   private async redactMcpAnswer(result: Awaited<ReturnType<McpConnections["execute"]>>) {
-    if (this.role === "owner") return result;
-    const secrets = await this.mcp.secrets();
+    const secrets =
+      this.role === "owner"
+        ? (await this.cachedTitleSecrets()).aws
+        : (await this.mcp.secretValues()).shared;
 
     if (!secrets.length) return result;
 
@@ -12955,10 +12970,6 @@ export class Agent extends DurableObject<Env> {
         block.type === "text" ? { ...block, text: redact(block.text, secrets) } : block,
       ),
     };
-  }
-
-  private async withMcpSecrets(secrets: readonly string[]) {
-    return [...secrets, ...(await this.mcp.secrets())];
   }
 
   private async saveTitle(
@@ -14789,6 +14800,30 @@ export class Agent extends DurableObject<Env> {
     if ("ok" in result) this.sessionsChanged("writer:credentials");
 
     return result;
+  }
+
+  async mcpAwsCredentials(name: string, input: AwsMcpCredentials) {
+    this.ownerOnly();
+    const credentials = Schema.decodeUnknownOption(AwsMcpCredentials)(input);
+
+    if (!MCP_NAME.test(name) || Option.isNone(credentials))
+      return {
+        error: "Expected an AWS access key ID, secret access key and optional session token",
+      };
+
+    try {
+      const result = await Effect.runPromise(
+        this.mcpMutationPermit.withPermit(
+          Effect.tryPromise(() => this.mcp.saveAwsCredentials(name, credentials.value)),
+        ),
+      );
+
+      if ("ok" in result) this.sessionsChanged("writer:credentials");
+
+      return result;
+    } catch {
+      return { error: "Could not save AWS credentials. Try again." };
+    }
   }
 
   async mcpRemove(name: string) {

@@ -768,6 +768,9 @@ export type ApiBody = {
 
   transport?: "http" | ClaudeTransport;
   headers?: Record<string, string>;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
 
   prompt?: string;
   schedule?: string | null;

@@ -4,6 +4,7 @@ import {
   MCP_SETTINGS_READ_ONLY,
   MCP_SERVERS_KEY,
   mcpAuthKey,
+  mcpAwsAuthKey,
   mcpKeyName,
   type InheritedMcpScope,
   type McpGrant,
@@ -22,6 +23,7 @@ export interface McpStore {
   delete(keys: string | string[]): Promise<boolean | number>;
 
   readonly writable?: boolean;
+  transaction?: DurableObjectStorage["transaction"];
 
   refreshGrant?(name: string, binding: McpServerBinding): Promise<McpGrant | undefined>;
 
@@ -54,16 +56,21 @@ export async function readBorrowedMcp(
       )
     : stored;
 
-  const names = Object.keys(servers);
+  const keys = Object.entries(servers).map(([name, entry]) =>
+    entry.aws ? mcpAwsAuthKey(name) : mcpAuthKey(name),
+  );
 
-  const records = names.length
-    ? await storage.get<McpServerAuth>(names.map(mcpAuthKey))
+  const records = keys.length
+    ? await storage.get<McpServerAuth>(keys)
     : new Map<string, McpServerAuth>();
 
   const auth: Record<string, McpServerAuth> = {};
 
   for (const [name, entry] of Object.entries(servers)) {
-    const record = currentMcpRecord(records.get(mcpAuthKey(name)), entry);
+    const record = currentMcpRecord(
+      records.get(entry.aws ? mcpAwsAuthKey(name) : mcpAuthKey(name)),
+      entry,
+    );
 
     if (record === undefined) continue;
     auth[name] = {
@@ -108,7 +115,7 @@ export class BorrowedMcpStore implements McpStore {
 
     const named = mcpKeyName(key);
 
-    if (named?.kind === "auth") {
+    if (named?.kind === "auth" || named?.kind === "aws-auth") {
       const auth = (await this.read()).auth[named.name];
 
       // SAFETY: `mcp:auth:<name>` holds exactly this record; `mcp.ts` reads it back by that type.

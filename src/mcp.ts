@@ -17,16 +17,21 @@ import {
   type PriorDiscovery,
   withUserAgent,
 } from "./mcp-client";
+import { type AwsMcpCredentials, mintAwsMcpToken, RETRY_MS } from "./mcp-aws";
+import { awsMcpRegion } from "./mcp-aws-endpoint";
 import type { McpStore } from "./mcp-borrowed";
 import { discoverMcpOauth, OauthDiscoveryError } from "./mcp-oauth-discovery";
 
 export const MCP_SERVERS_KEY = "mcp:servers";
 export const mcpAuthKey = (name: string) => `mcp:auth:${name}`;
+export const mcpAwsAuthKey = (name: string) => `mcp:aws-auth:${name}`;
 export const mcpToolsKey = (name: string) => `mcp:tools:${name}`;
 const pendingKey = (state: string) => `mcp:pending:${state}`;
 
-export function mcpKeyName(key: string): { kind: "auth" | "tools"; name: string } | undefined {
-  for (const kind of ["auth", "tools"] as const) {
+export function mcpKeyName(
+  key: string,
+): { kind: "auth" | "aws-auth" | "tools"; name: string } | undefined {
+  for (const kind of ["auth", "aws-auth", "tools"] as const) {
     const prefix = `mcp:${kind}:`;
 
     if (key.startsWith(prefix)) return { kind, name: key.slice(prefix.length) };
@@ -48,6 +53,7 @@ export interface McpServerEntry {
   url: string;
 
   headers?: Record<string, string>;
+  aws?: true;
 }
 
 export interface McpConnection {
@@ -57,6 +63,7 @@ export interface McpConnection {
   target: string;
 
   headerKeys: string[];
+  awsCredentials?: "available" | "configured";
   status: "connected" | "needs-auth" | "unreachable";
   detail?: string;
 }
@@ -68,12 +75,17 @@ export interface McpOauthStatus {
   manualToken: boolean;
 }
 
+const AwsMcpOperation = Schema.Literals(["discovery", "tool"]);
+
+type AwsMcpOperation = typeof AwsMcpOperation.Type;
+
 export interface McpGrant {
   tokens: { accessToken: string; refreshToken?: string; expiresAt?: number };
   updatedAt: string;
   connectedBy?: string;
 
   refreshable?: true;
+  awsRecovery?: AwsMcpOperation;
 }
 
 export interface McpServerAuth {
@@ -90,6 +102,10 @@ interface ServerAuth extends McpServerAuth {
   scopes?: string[];
   endpoints: { authorize: string; token: string; register?: string };
   clientId: string;
+}
+
+interface AwsServerAuth extends McpServerAuth {
+  credentials: AwsMcpCredentials;
 }
 
 export interface ToolList {
@@ -156,12 +172,19 @@ export const MCP_REFUSAL =
 
 export type InheritedMcpScope = false | { allow?: readonly string[] };
 
-export type McpServerBinding = Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl">;
+export type McpServerBinding = Pick<McpServerAuth, "serverId" | "epoch" | "serverUrl"> & {
+  rejectedToken?: string;
+  awsOperation?: AwsMcpOperation;
+  acceptedToken?: string;
+};
 
 export const McpServerBindingSchema = Schema.Struct({
   serverId: Schema.String,
   epoch: Schema.Number,
   serverUrl: Schema.String,
+  rejectedToken: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  awsOperation: Schema.optional(AwsMcpOperation),
+  acceptedToken: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
 });
 
 export const MCP_SETTINGS_READ_ONLY =
@@ -380,7 +403,10 @@ export function borrowableGrant(grant: McpGrant): McpGrant {
     },
     updatedAt: grant.updatedAt,
     ...(grant.connectedBy !== undefined && { connectedBy: grant.connectedBy }),
-    ...(grant.tokens.refreshToken !== undefined && { refreshable: true as const }),
+    ...(grant.awsRecovery && { awsRecovery: grant.awsRecovery }),
+    ...((grant.refreshable || grant.tokens.refreshToken !== undefined) && {
+      refreshable: true as const,
+    }),
   };
 }
 
@@ -396,7 +422,10 @@ function unchanged(before: McpServerEntry, after: McpServerEntry | undefined) {
 export class McpConnections {
   private statusCache: { data: McpConnection[]; ts: number } | null = null;
   private readonly capable = new Map<string, { capable: boolean; ts: number; soft: boolean }>();
-  private readonly refreshing = new Map<string, Promise<void>>();
+  private readonly refreshing = new Map<string, Promise<string | undefined>>();
+
+  private readonly rejected = new Map<string, { token: string; operation: AwsMcpOperation }>();
+  private readonly retry = new Map<string, { until: number; error: string }>();
 
   private readonly listing = new Map<string, Promise<ToolList>>();
 
@@ -424,6 +453,15 @@ export class McpConnections {
     }
   }
 
+  private awsTransaction<A>(run: (txn: DurableObjectTransaction) => Promise<A>) {
+    const store = this.store;
+
+    if (!store.transaction) throw new Error("AWS credentials require owner storage");
+    const commit = store.transaction.bind(store);
+
+    return this.write(() => commit(run));
+  }
+
   async servers(): Promise<Record<string, McpServerEntry>> {
     return (await this.store.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY)) ?? {};
   }
@@ -449,7 +487,9 @@ export class McpConnections {
 
     if (!entry) return { entry: undefined, auth: undefined };
 
-    return { entry, auth: currentMcpRecord(await this.store.get<T>(mcpAuthKey(name)), entry) };
+    const key = entry.aws ? mcpAwsAuthKey(name) : mcpAuthKey(name);
+
+    return { entry, auth: currentMcpRecord(await this.store.get<T>(key), entry) };
   }
 
   async add(input: typeof AddMcpServer.Type): Promise<{ ok: true } | { error: string }> {
@@ -498,14 +538,73 @@ export class McpConnections {
     return { ok: true };
   }
 
+  async saveAwsCredentials(name: string, credentials: AwsMcpCredentials) {
+    this.writable();
+    const entry = (await this.servers())[name];
+
+    if (!entry || !awsMcpRegion(entry.url))
+      return { error: "AWS credentials require an HTTPS AWS MCP server URL." };
+
+    if (Object.keys(entry.headers ?? {}).length)
+      return {
+        error:
+          "Remove and re-add the AWS MCP server without headers before connecting AWS credentials.",
+      };
+
+    const token = await mintAwsMcpToken(entry.url, credentials);
+
+    if ("error" in token) return { error: token.error };
+    const checked = await this.probeAws(entry.url, `Bearer ${token.accessToken}`);
+
+    if (checked.status !== "connected") return { error: checked.detail ?? AWS_GRANT_MISSING };
+
+    if (token.expiresAt <= Date.now()) return { error: AWS_GRANT_MISSING };
+    const epoch = epochOf(entry) + 1;
+
+    const auth: AwsServerAuth = {
+      serverId: entry.id,
+      serverUrl: entry.url,
+      epoch,
+      credentials,
+      shared: awsGrant(token),
+    };
+
+    await this.awsTransaction(async (txn) => {
+      const servers = (await txn.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY)) ?? {};
+
+      if (!unchanged(entry, servers[name])) throw new Error("AWS MCP server changed");
+      servers[name] = { ...entry, epoch, aws: true };
+      await txn.put({ [MCP_SERVERS_KEY]: servers, [mcpAwsAuthKey(name)]: auth });
+      await txn.delete(mcpAuthKey(name));
+    });
+    this.rejected.delete(name);
+    this.retry.delete(name);
+    this.statusCache = null;
+
+    return { ok: true as const };
+  }
+
   async remove(name: string): Promise<{ ok: true } | { error: string }> {
     this.writable();
     const servers = await this.servers();
 
-    if (!servers[name]) return { error: `Server "${name}" not found` };
+    const entry = servers[name];
+
+    if (!entry) return { error: `Server "${name}" not found` };
     delete servers[name];
-    await this.writeServers(servers);
-    await this.removeAuth(name);
+
+    if (entry.aws || awsMcpRegion(entry.url)) {
+      await this.awsTransaction(async (txn) => {
+        await txn.put(MCP_SERVERS_KEY, servers);
+        await txn.delete([mcpAuthKey(name), mcpAwsAuthKey(name), mcpToolsKey(name)]);
+      });
+      this.rejected.delete(name);
+      this.retry.delete(name);
+      this.statusCache = null;
+    } else {
+      await this.writeServers(servers);
+      await this.removeAuth(name);
+    }
 
     return { ok: true };
   }
@@ -525,12 +624,51 @@ export class McpConnections {
   }
 
   private async check(name: string, entry: McpServerEntry): Promise<McpConnection> {
-    const base = {
+    const base: Pick<
+      McpConnection,
+      "name" | "transport" | "target" | "headerKeys" | "awsCredentials"
+    > = {
       name,
       transport: "http" as const,
       target: sanitizedTarget(entry.url),
       headerKeys: Object.keys(entry.headers ?? {}),
     };
+
+    if (entry.aws) {
+      base.awsCredentials = "configured";
+
+      try {
+        const authorization = await this.grantHeader(name, entry);
+
+        if (!authorization) throw new AwsGrantError(AWS_GRANT_MISSING);
+        const probe = await this.probeAws(entry.url, authorization);
+
+        if (probe.unauthorized && (await this.rejectAws(name, entry, authorization, "discovery")))
+          return { ...base, status: "needs-auth", detail: AWS_RECOVERY_REFUSED };
+
+        if (probe.status === "connected")
+          await this.acceptAws(name, entry, authorization, "discovery");
+
+        return { ...base, status: probe.status, ...(probe.detail && { detail: probe.detail }) };
+      } catch (error) {
+        return {
+          ...base,
+          status: "needs-auth",
+          detail: error instanceof AwsGrantError ? error.message : AWS_GRANT_MISSING,
+        };
+      }
+    }
+
+    if (awsMcpRegion(entry.url) && !base.headerKeys.length) {
+      base.awsCredentials = "available";
+
+      if (!(await this.grantHeader(name, entry)))
+        return {
+          ...base,
+          status: "needs-auth",
+          detail: "Connect with AWS credentials from this card's menu",
+        };
+    }
 
     try {
       const secure = new URL(entry.url).protocol === "https:";
@@ -584,6 +722,45 @@ export class McpConnections {
     }
   }
 
+  private async probeAws(
+    url: string,
+    authorization: string,
+  ): Promise<{
+    status: McpConnection["status"];
+    detail?: string;
+    unauthorized?: boolean;
+  }> {
+    try {
+      const session = await openMcpSession(
+        url,
+        { Authorization: authorization },
+        undefined,
+        undefined,
+        true,
+      );
+
+      try {
+        await session.listTools();
+      } catch (error) {
+        session.close(!(error instanceof McpHttpError && error.status === 401));
+        throw error;
+      }
+
+      session.close();
+
+      return { status: "connected" };
+    } catch (error) {
+      if (error instanceof McpHttpError && [401, 403].includes(error.status))
+        return {
+          status: "needs-auth",
+          detail: `AWS MCP refused access (HTTP ${error.status}). Check the IAM identity's permissions.`,
+          unauthorized: error.status === 401,
+        };
+
+      return { status: "unreachable", detail: "Could not list tools on the AWS MCP server." };
+    }
+  }
+
   private async oauthCapable(serverUrl: string) {
     const hit = this.capable.get(serverUrl);
 
@@ -612,7 +789,7 @@ export class McpConnections {
       manualToken: entry !== undefined && supportsManualToken(name, entry.url),
     };
 
-    if (auth?.shared)
+    if (!entry?.aws && auth?.shared)
       status.shared = { connectedBy: auth.shared.connectedBy, updatedAt: auth.shared.updatedAt };
 
     return status;
@@ -678,6 +855,8 @@ export class McpConnections {
     const entry = (await this.servers())[name];
 
     if (!entry) throw new Error(`Server "${name}" not found`);
+
+    if (entry.aws) throw new Error("This connection uses AWS credentials, not browser OAuth.");
     const redirectUri = `${origin}/api/connections/mcp-oauth/callback`;
     const auth = await this.ensureServerAuth(name, entry, redirectUri);
     const verifier = randomToken(32);
@@ -775,7 +954,7 @@ export class McpConnections {
     const servers = await this.servers();
     const entry = servers[name];
 
-    if (!entry) return false;
+    if (!entry || entry.aws) return false;
     const { auth } = await this.current<ServerAuth>(name);
     const had = auth?.shared !== undefined;
 
@@ -830,35 +1009,93 @@ export class McpConnections {
   }
 
   private async grantHeader(name: string, entry: McpServerEntry): Promise<string | undefined> {
+    if (entry.aws && !awsMcpRegion(entry.url)) throw new AwsGrantError(AWS_GRANT_MISSING);
     let { auth } = await this.current(name);
+    let failure: string | undefined;
 
-    if (!auth?.shared) return undefined;
-
-    if (needsRefresh(auth.shared)) {
-      await this.refreshGrant(name, auth);
+    if (
+      auth?.shared &&
+      (needsRefresh(auth.shared) ||
+        this.rejected.get(name)?.token === auth.shared.tokens.accessToken)
+    ) {
+      failure = await this.refreshGrant(name, auth);
       ({ auth } = await this.current(name));
     }
 
-    if (auth?.serverId !== entry.id || auth.serverUrl !== entry.url) return undefined;
-    const stored = auth.shared;
+    const stored = currentMcpRecord(auth, entry)?.shared;
 
-    if (!stored || isExpired(stored)) return undefined;
+    if (
+      !stored ||
+      isExpired(stored) ||
+      (entry.aws &&
+        (!stored.tokens.expiresAt || this.rejected.get(name)?.token === stored.tokens.accessToken))
+    ) {
+      if (entry.aws) throw new AwsGrantError(failure ?? AWS_GRANT_MISSING);
+
+      return undefined;
+    }
 
     return `Bearer ${stored.tokens.accessToken}`;
   }
 
-  private refresh(name: string): Promise<void> {
+  private refresh(name: string): Promise<string | undefined> {
     this.writable();
 
     const running = this.refreshing.get(name);
 
     if (running) return running;
 
+    let aws = false;
+
     const run = (async () => {
-      const { auth } = await this.current<ServerAuth>(name);
+      const { entry, auth } = await this.current<ServerAuth | AwsServerAuth>(name);
+      aws = entry?.aws === true;
       const stored = auth?.shared;
 
-      if (!auth || !stored?.tokens.refreshToken || !needsRefresh(stored)) return;
+      if (entry?.aws) {
+        if (!auth || !("credentials" in auth) || !stored) return;
+
+        const rejection = this.rejected.get(name);
+
+        const recovery =
+          rejection?.token === stored.tokens.accessToken ? rejection.operation : stored.awsRecovery;
+
+        if (!needsRefresh(stored) && rejection?.token !== stored.tokens.accessToken) return;
+        const retry = this.retry.get(name);
+
+        if (retry && Date.now() < retry.until) return retry.error;
+        const token = await mintAwsMcpToken(entry.url, auth.credentials);
+
+        if (!unchanged(entry, (await this.servers())[name])) return;
+
+        if ("error" in token) {
+          if (token.retryMs)
+            this.retry.set(name, { until: Date.now() + token.retryMs, error: token.error });
+
+          return token.error;
+        }
+
+        if (token.accessToken === this.rejected.get(name)?.token) {
+          this.cooldownForAwsRejection(name);
+
+          return AWS_RECOVERY_REFUSED;
+        }
+
+        await this.awsTransaction(async (txn) => {
+          const servers = await txn.get<Record<string, McpServerEntry>>(MCP_SERVERS_KEY);
+
+          if (unchanged(entry, servers?.[name]))
+            await txn.put(mcpAwsAuthKey(name), {
+              ...auth,
+              shared: { ...awsGrant(token), ...(recovery && { awsRecovery: recovery }) },
+            });
+        });
+
+        return;
+      }
+
+      if (!auth || !("endpoints" in auth) || !stored?.tokens.refreshToken || !needsRefresh(stored))
+        return;
       const spent = stored.tokens.refreshToken;
 
       const body = new URLSearchParams({
@@ -884,10 +1121,12 @@ export class McpConnections {
 
       if (!response.ok || !res.access_token)
         throw new Error(`Token refresh for ${name} failed (HTTP ${response.status})`);
-      const { auth: current } = await this.current<ServerAuth>(name);
+      const { auth: current } = await this.current<ServerAuth | AwsServerAuth>(name);
 
       if (
-        current?.serverId !== auth.serverId ||
+        current === undefined ||
+        !("endpoints" in current) ||
+        current.serverId !== auth.serverId ||
         current.epoch !== auth.epoch ||
         current.shared?.tokens.refreshToken !== spent
       )
@@ -898,9 +1137,12 @@ export class McpConnections {
       current.shared = next;
       await this.writeAuth(name, current);
     })()
-      .catch((error) =>
-        console.error(`[mcp] ${error instanceof Error ? error.message : "token refresh failed"}`),
-      )
+      .catch((error) => {
+        if (aws) return "Could not renew AWS access. Re-check the connection in Settings.";
+        console.error(`[mcp] ${error instanceof Error ? error.message : "token refresh failed"}`);
+
+        return undefined;
+      })
       .finally(() => this.refreshing.delete(name));
 
     this.refreshing.set(name, run);
@@ -915,21 +1157,50 @@ export class McpConnections {
       serverId: auth.serverId,
       epoch: auth.epoch,
       serverUrl: auth.serverUrl,
+      ...(auth.shared &&
+        this.rejected.get(name)?.token === auth.shared.tokens.accessToken && {
+          rejectedToken: auth.shared.tokens.accessToken,
+          awsOperation: this.rejected.get(name)?.operation,
+        }),
     });
   }
 
   async refreshBorrowed(name: string, binding: McpServerBinding): Promise<McpGrant | undefined> {
-    const { auth } = await this.current<ServerAuth>(name);
+    const { entry, auth } = await this.current(name);
 
     if (auth === undefined || !sameServer(auth, binding)) return undefined;
+    const grant = auth.shared;
 
-    await this.refresh(name);
-    const { auth: fresh } = await this.current<ServerAuth>(name);
+    if (entry?.aws && grant && binding.acceptedToken === grant.tokens.accessToken) {
+      await this.clearAwsRecovery(name, auth, grant, binding.awsOperation ?? "discovery");
+      const { auth: fresh } = await this.current(name);
+
+      return fresh?.shared && sameServer(fresh, binding)
+        ? borrowableGrant(fresh.shared)
+        : undefined;
+    }
+
+    if (entry?.aws && binding.rejectedToken && grant) {
+      if (grant.tokens.accessToken === binding.rejectedToken) {
+        this.markAwsRejected(name, grant, binding.awsOperation ?? "discovery");
+      } else if (!isExpired(grant) && grant.tokens.accessToken !== this.rejected.get(name)?.token) {
+        return borrowableGrant(grant);
+      }
+    }
+
+    const failure = await this.refresh(name);
+
+    if (entry?.aws && failure === AWS_RECOVERY_REFUSED) throw new AwsGrantError(failure);
+    const { auth: fresh } = await this.current(name);
 
     if (fresh === undefined || !sameServer(fresh, binding)) return undefined;
-    const grant = fresh.shared;
+    const renewed = fresh.shared;
 
-    return grant && !isExpired(grant) ? borrowableGrant(grant) : undefined;
+    return renewed &&
+      !isExpired(renewed) &&
+      renewed.tokens.accessToken !== this.rejected.get(name)?.token
+      ? borrowableGrant(renewed)
+      : undefined;
   }
 
   private async requestHeaders(name: string, entry: McpServerEntry) {
@@ -937,6 +1208,9 @@ export class McpConnections {
       throw new Error(`${name} uses plain HTTP. Remove it and add it again with an https:// URL.`);
     const headers = { ...entry.headers };
     const grant = await this.grantHeader(name, entry);
+
+    if (!grant && awsMcpRegion(entry.url) && !Object.keys(headers).length)
+      throw new AwsGrantError(AWS_GRANT_MISSING);
 
     if (grant) {
       for (const key of Object.keys(headers))
@@ -951,24 +1225,125 @@ export class McpConnections {
     return this.store.scope === undefined ? {} : await this.store.scope();
   }
 
-  async secrets(): Promise<string[]> {
-    if (this.store.secrets !== undefined) return await this.store.secrets();
+  async secretValues(): Promise<{ shared: string[]; aws: string[] }> {
+    if (this.store.secrets !== undefined) return { shared: await this.store.secrets(), aws: [] };
 
     const servers = await this.servers();
-    const secrets: string[] = [];
+    const shared: string[] = [];
+    const aws: string[] = [];
 
     for (const [name, entry] of Object.entries(servers)) {
-      secrets.push(...Object.values(entry.headers ?? {}).filter((value) => value.length >= 8));
-      const auth = await this.store.get<ServerAuth>(mcpAuthKey(name));
+      shared.push(...Object.values(entry.headers ?? {}).filter((value) => value.length >= 8));
+
+      const auth = await this.store.get<ServerAuth | AwsServerAuth>(
+        entry.aws ? mcpAwsAuthKey(name) : mcpAuthKey(name),
+      );
+
+      const secrets = entry.aws || (auth && "credentials" in auth) ? aws : shared;
 
       if (auth?.shared) {
         secrets.push(auth.shared.tokens.accessToken);
 
         if (auth.shared.tokens.refreshToken) secrets.push(auth.shared.tokens.refreshToken);
       }
+
+      if (auth && "credentials" in auth) {
+        const { accessKeyId, secretAccessKey, sessionToken } = auth.credentials;
+        aws.push(accessKeyId, secretAccessKey);
+
+        if (sessionToken) aws.push(sessionToken);
+      }
     }
 
-    return secrets;
+    return { shared, aws };
+  }
+
+  private cooldownForAwsRejection(name: string) {
+    this.retry.set(name, { until: Date.now() + RETRY_MS, error: AWS_RECOVERY_REFUSED });
+  }
+
+  private markAwsRejected(name: string, grant: McpGrant, operation: AwsMcpOperation) {
+    const token = grant.tokens.accessToken;
+    const prior = this.rejected.get(name);
+
+    if (prior?.token !== token) {
+      this.rejected.set(name, {
+        token,
+        operation: grant.awsRecovery === "tool" ? "tool" : operation,
+      });
+      this.statusCache = null;
+
+      if (grant.awsRecovery && this.store.writable !== false) this.cooldownForAwsRejection(name);
+    }
+
+    return grant.awsRecovery !== undefined;
+  }
+
+  private async rejectAws(
+    name: string,
+    entry: McpServerEntry,
+    authorization: string,
+    operation: AwsMcpOperation,
+  ) {
+    const { auth } = await this.current(name);
+    const grant = currentMcpRecord(auth, entry)?.shared;
+
+    return grant && authorization === `Bearer ${grant.tokens.accessToken}`
+      ? this.markAwsRejected(name, grant, operation)
+      : false;
+  }
+
+  private async clearAwsRecovery(
+    name: string,
+    binding: McpServerBinding,
+    grant: McpGrant,
+    operation: AwsMcpOperation,
+  ) {
+    if (!grant.awsRecovery || (grant.awsRecovery === "tool" && operation === "discovery")) return;
+
+    await this.awsTransaction(async (txn) => {
+      const auth = await txn.get<AwsServerAuth>(mcpAwsAuthKey(name));
+      const current = auth?.shared;
+
+      if (
+        !auth ||
+        !sameServer(auth, binding) ||
+        current?.tokens.accessToken !== grant.tokens.accessToken
+      )
+        return;
+
+      if (this.rejected.get(name)?.token === grant.tokens.accessToken) return;
+      delete current.awsRecovery;
+      await txn.put(mcpAwsAuthKey(name), auth);
+    });
+  }
+
+  private async acceptAws(
+    name: string,
+    entry: McpServerEntry,
+    authorization: string,
+    operation: AwsMcpOperation,
+  ) {
+    const { auth } = await this.current(name);
+    const current = currentMcpRecord(auth, entry);
+    const grant = current?.shared;
+
+    if (!current || !grant?.awsRecovery || authorization !== `Bearer ${grant.tokens.accessToken}`)
+      return;
+
+    if (grant.awsRecovery === "tool" && operation === "discovery") return;
+
+    if (this.store.refreshGrant === undefined) {
+      await this.clearAwsRecovery(name, current, grant, operation);
+    } else {
+      await this.store.refreshGrant(name, {
+        serverId: current.serverId,
+        epoch: current.epoch,
+        serverUrl: current.serverUrl,
+        acceptedToken: grant.tokens.accessToken,
+        awsOperation: operation,
+      });
+    }
   }
 
   private forget(error: Error) {
@@ -986,23 +1361,74 @@ export class McpConnections {
     }
   }
 
-  private async open(name: string, entry: McpServerEntry, headers: Record<string, string>) {
+  private async open(
+    name: string,
+    entry: McpServerEntry,
+    headers: Record<string, string>,
+    operation: AwsMcpOperation,
+  ) {
     const key = `${entry.id}:${epochOf(entry)}:${entry.url}`;
 
+    let rejected = false;
+
+    const usesRejectedToken = () => {
+      const token = this.rejected.get(name)?.token;
+
+      return rejected || (token !== undefined && headers.Authorization === `Bearer ${token}`);
+    };
+
+    const onError = async (error: McpHttpError) => {
+      if (entry.aws && error.status === 401) {
+        rejected = true;
+
+        if (await this.rejectAws(name, entry, headers.Authorization, operation))
+          return new McpHttpError(AWS_RECOVERY_REFUSED, 401);
+      }
+
+      return error;
+    };
+
     try {
-      const session: McpSession = await openMcpSession(entry.url, headers, this.eras.get(key), () =>
-        this.eras.delete(key),
+      const session: McpSession = await openMcpSession(
+        entry.url,
+        headers,
+        this.eras.get(key),
+        () => this.eras.delete(key),
+        entry.aws,
       );
 
       this.eras.set(key, session.prior);
 
-      return session;
+      if (!entry.aws) return session;
+
+      const watch = async <T>(run: () => Promise<T>) => {
+        if (usesRejectedToken()) throw new AwsGrantError(AWS_GRANT_MISSING);
+
+        try {
+          const result = await run();
+          await this.acceptAws(name, entry, headers.Authorization, operation).catch(() => {});
+
+          return result;
+        } catch (error) {
+          throw error instanceof McpHttpError ? await onError(error) : error;
+        }
+      };
+
+      return {
+        ...session,
+        close: () => session.close(!usesRejectedToken()),
+        listTools: (...args: Parameters<McpSession["listTools"]>) =>
+          watch(() => session.listTools(...args)),
+        callTool: (...args: Parameters<McpSession["callTool"]>) =>
+          watch(() => session.callTool(...args)),
+      };
     } catch (error) {
+      const failure = error instanceof McpHttpError ? await onError(error) : error;
       this.eras.delete(key);
 
-      if (error instanceof Error) this.forget(error);
+      if (failure instanceof Error) this.forget(failure);
 
-      throw error;
+      throw failure;
     }
   }
 
@@ -1030,7 +1456,13 @@ export class McpConnections {
   }
 
   private async fetchTools(name: string, entry: McpServerEntry): Promise<ToolList> {
-    const session = await this.open(name, entry, await this.requestHeaders(name, entry));
+    const session = await this.open(
+      name,
+      entry,
+      await this.requestHeaders(name, entry),
+      "discovery",
+    );
+
     const tools: CatalogTool[] = [];
     const cut: { tool: CatalogTool; full: string }[] = [];
     const cursors = new Set<string>();
@@ -1179,7 +1611,7 @@ export class McpConnections {
       if (open) return open;
 
       const opened = this.requestHeaders(name, entry).then((headers) =>
-        this.open(name, entry, headers),
+        this.open(name, entry, headers, "tool"),
       );
 
       sessions.set(name, opened);
@@ -1265,6 +1697,22 @@ async function tokenResponse(response: Response): Promise<typeof TokenResponse.T
   );
 }
 
+const AWS_GRANT_MISSING =
+  "No valid AWS access token. Re-check or replace the AWS credentials in Settings > Connections.";
+
+const AWS_RECOVERY_REFUSED =
+  "AWS MCP refused the renewed access token (HTTP 401). Try again shortly or check the IAM identity in Settings > Connections.";
+
+class AwsGrantError extends Error {}
+
+function awsGrant(token: { accessToken: string; expiresAt: number; updatedAt: string }): McpGrant {
+  return {
+    tokens: { accessToken: token.accessToken, expiresAt: token.expiresAt },
+    updatedAt: token.updatedAt,
+    refreshable: true,
+  };
+}
+
 function grant(accessToken: string, refreshToken?: string, expiresIn?: number): McpGrant {
   const tokens: McpGrant["tokens"] = { accessToken };
 
@@ -1300,7 +1748,7 @@ function needsRefresh(grant: McpGrant) {
 function isExpired(grant: McpGrant) {
   const { expiresAt } = grant.tokens;
 
-  return !!expiresAt && expiresAt < Date.now();
+  return !!expiresAt && expiresAt <= Date.now();
 }
 
 async function registerClient(name: string, register: string, redirectUri: string) {
